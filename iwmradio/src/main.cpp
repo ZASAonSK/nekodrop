@@ -280,6 +280,11 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
     if (status == 0xFFFFFFFFu) {
       log_line("cmd-test: FAILED: " + cerr);
+      char ci[16]; std::snprintf(ci, sizeof(ci), "%08X", access.read32(iwm::regs::CSR_INT));
+      log_line(std::string("cmd-test: CSR_INT=0x") + ci);
+      if (rx_ring.status)
+        log_line("cmd-test: " + iwm::cmd::dump_rx(*rx_ring.buffers, rx_ring.rb_count,
+                                                  *rx_ring.status));
       return 1;
     }
     log_line("cmd-test: TX_ANT reply status=0x" +

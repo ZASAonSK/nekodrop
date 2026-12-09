@@ -175,6 +175,35 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
   return false;
 }
 
+// Diagnostic: dump the RX status and the first bytes of each receive buffer
+// so a real-card run reveals whether a reply landed and where. Only RBs whose
+// len_n_flags looks valid (not all-ones) are shown.
+inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
+                           const dma::DmaSegment &status) {
+  std::string s;
+  const uint8_t *st = status.va;
+  char b[32];
+  std::snprintf(b, sizeof(b), "rx-status closed=%u finished=%u",
+                rd16le(st + 0), rd16le(st + 4));
+  s += b;
+  for (size_t i = 0; i < rb_count; ++i) {
+    const uint8_t *rb = rx_buffers.va + i * dma::kDmaPageBytes;
+    const uint32_t lnf = rd32le(rb);
+    if (lnf == 0 || lnf == 0xFFFFFFFFu) continue;
+    const uint32_t flen = lnf & 0x3FFF;
+    std::snprintf(b, sizeof(b), " | RB%u len=%u code=%02X idx=%u qid=%02X",
+                  unsigned(i), flen, rb[4], rb[6], rb[7]);
+    s += b;
+    if (flen >= 8) {
+      s += " data=";
+      for (size_t k = 0; k < std::min<size_t>(16, flen); ++k) {
+        std::snprintf(b, sizeof(b), "%02X", rb[8 + k]); s += b;
+      }
+    }
+  }
+  return s;
+}
+
 // ---- Command channel: sends commands through queue 9 and waits for replies -
 // Holds two DMA regions prepared by the caller from the AWE pool:
 //   cmd_ring  : kCmdQueueEntries * kTfdBytes  (gen2 TFD descriptors, 256B-aligned)
@@ -231,7 +260,9 @@ class CommandChannel {
       }
       sleep_us(500);
     }
-    error = "cmd: no response for code 0x" + std::to_string(code);
+    char cb[16];
+    std::snprintf(cb, sizeof(cb), "%02X", code);
+    error = "cmd: no response for code 0x" + std::string(cb);
     return 0xFFFFFFFFu;
   }
 
