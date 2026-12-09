@@ -487,14 +487,18 @@ int main() {
     p2[4] = 0x1c; p2[5] = 0; p2[6] = 3; p2[7] = 9;
     p2[8] = 0; p2[9] = 0; p2[10] = 0; p2[11] = 0; // status 0
     iwm::cmd::CmdResponse resp;
-    check(iwm::cmd::find_response(rb.data(), rb.size(), 9, 3, resp),
-          "cmd: find_response locates matching qid/idx");
+    check(iwm::cmd::find_response(rb.data(), rb.size(), 0x1c, 9, 3, resp),
+          "cmd: find_response locates matching code/qid/idx");
     check(resp.found && resp.code == 0x1c && resp.idx == 3 && resp.qid == 9 &&
           resp.status == 0,
           "cmd: response echoes code/idx/qid and status");
     iwm::cmd::CmdResponse miss;
-    check(!iwm::cmd::find_response(rb.data(), rb.size(), 9, 7, miss),
+    check(!iwm::cmd::find_response(rb.data(), rb.size(), 0x1c, 9, 7, miss),
           "cmd: find_response rejects wrong idx");
+    // An ALIVE notification (code 0x01) with matching idx must NOT be taken
+    // as a command reply.
+    check(!iwm::cmd::find_response(rb.data(), rb.size(), 0x98, 9, 3, miss),
+          "cmd: find_response rejects wrong code (ALIVE not a reply)");
   }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");

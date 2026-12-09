@@ -141,7 +141,7 @@ inline uint16_t rd16le(const uint8_t *p) {
 // command. Packet framing mirrors itlwm iwm_rx_pkt_valid: len_n_flags low 14
 // bits = bytes after the 4-byte length word; skip the all-ones invalid marker.
 inline bool find_response(const uint8_t *rb, size_t rb_bytes,
-                          uint8_t want_qid, uint8_t want_idx,
+                          uint8_t want_code, uint8_t want_qid, uint8_t want_idx,
                           CmdResponse &out) {
   size_t offset = 0;
   const size_t minsz = 4 + 4; // len_n_flags + cmd_header
@@ -149,7 +149,7 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
     const uint8_t *pkt = rb + offset;
     const uint32_t lnf = rd32le(pkt);
     const uint32_t frame_len = lnf & 0x3FFF;
-    if (lnf == 0xFFFFFFFFu || frame_len < 4 ||
+    if (lnf == 0xFFFFFFFFu || lnf == 0 || frame_len < 4 ||
         offset + 4 + frame_len > rb_bytes) break;
     const uint8_t code = pkt[4];
     const uint8_t flags = pkt[5];
@@ -157,7 +157,11 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
     const uint8_t qid = pkt[7];
     const size_t payload_len = frame_len - 4; // minus iwm_cmd_header
     const uint8_t *payload = pkt + 8;
-    if ((qid & 0x7F) == want_qid && idx == want_idx) {
+    // Command replies carry the command's opcode as the packet code and echo
+    // its idx/qid (qid may have bit 7 set = reply-from-firmware). Requiring the
+    // opcode avoids mistaking the ALIVE notification (code 0x01) for a reply.
+    const bool qid_ok = (qid & 0x7F) == want_qid || (qid & 0x7F) == 0;
+    if (code == want_code && idx == want_idx && qid_ok) {
       out.found = true;
       out.code = code;
       out.flags = flags;
@@ -168,7 +172,7 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
       out.status = payload_len >= 4 ? rd32le(payload) : 0;
       return true;
     }
-    // Advance to the next packet (4-byte aligned).
+    // Advance to the next packet (4-byte aligned), like itlwm iwm_rx_pkt.
     const size_t step = 4 + ((frame_len + 3) & ~size_t(3));
     if (step == 0) break;
     offset += step;
@@ -187,15 +191,14 @@ inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
   std::snprintf(b, sizeof(b), "rx-status closed=%u finished=%u",
                 rd16le(st + 0), rd16le(st + 4));
   s += b;
-  for (size_t i = 0; i < rb_count; ++i) {
+  for (size_t i = 0; i < std::min<size_t>(rb_count, 8); ++i) {
     const uint8_t *rb = rx_buffers.va + i * dma::kDmaPageBytes;
     const uint32_t lnf = rd32le(rb);
-    if (lnf == 0 || lnf == 0xFFFFFFFFu) continue;
     const uint32_t flen = lnf & 0x3FFF;
-    std::snprintf(b, sizeof(b), " | RB%u len=%u code=%02X idx=%u qid=%02X",
-                  unsigned(i), flen, rb[4], rb[6], rb[7]);
+    std::snprintf(b, sizeof(b), " | RB%u lnf=%08X len=%u code=%02X/%02X idx=%u qid=%02X",
+                  unsigned(i), lnf, flen, rb[4], rb[5], rb[6], rb[7]);
     s += b;
-    if (flen >= 8) {
+    if (flen >= 8 && lnf != 0xFFFFFFFFu) {
       s += " data=";
       for (size_t k = 0; k < std::min<size_t>(16, flen); ++k) {
         std::snprintf(b, sizeof(b), "%02X", rb[8 + k]); s += b;
@@ -277,7 +280,7 @@ class CommandChannel {
       for (size_t b = 0; b < rb_count; ++b) {
         CmdResponse resp;
         if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
-                          dma::kDmaPageBytes, kCmdQueue, idx, resp)) {
+                          dma::kDmaPageBytes, code, kCmdQueue, idx, resp)) {
           return resp.status;
         }
       }
