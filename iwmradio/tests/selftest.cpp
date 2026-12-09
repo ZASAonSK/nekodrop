@@ -638,8 +638,8 @@ int main() {
     check(slot[4 + 16] == 2 && slot[4 + 49] == 3 && slot[4 + 50] == 3 &&
               slot[4 + 51] == 8,
           "cmd: TX_CMD uses monitor station and retry limits");
-    const size_t tfd_off = 7 * iwm::dma::kTfdBytes;
-    const uint16_t hi = tfd[tfd_off + 9];
+    const size_t tfd_off = 7 * iwm::dma::kTfdBytes + iwm::dma::kTfdTbOff;
+    const uint16_t hi = tfd[tfd_off + 5];
     check(tfd[tfd_off + 2] == 0x10 && hi == ((20 << 4) >> 8),
           "cmd: TX TFD TB0 carries first 20 bytes");
   }
