@@ -172,19 +172,17 @@ bool AweDmaPool::map(RingLayout &layout, std::string &error) {
   if (!_view) { error = "AWE pool not initialised"; return false; }
   std::vector<size_t> starts;
   if (!detail::plan_segment_starts(_pages, layout, starts, error)) return false;
+  // remap_view() already mapped ALL frames into the view in physical order:
+  // virtual page `at` is backed by physical frame `_pages[at]`. Mirroring
+  // iwxradio's DmaPool::alloc(), recording va/pa is all that is needed. A
+  // second MapUserPhysicalPages() of a live AWE region fails with ERROR_INVALID
+  //_PARAMETER, which is what the previous revision hit on the 3165 machine.
   for (size_t idx = 0; idx < layout.segments.size(); ++idx) {
     DmaSegment &seg = layout.segments[idx];
     const size_t at = starts[idx];
-    std::vector<uintptr_t> frames;
-    frames.reserve(seg.pages);
-    for (size_t k = 0; k < seg.pages; ++k) frames.push_back(_pages[at + k]);
-    uint8_t *va = _view + at * kDmaPageBytes;
-    if (!MapUserPhysicalPages(va, frames.size(), frames.data())) {
-      error = std::string("MapUserPhysicalPages failed for ") + seg.name;
-      return false;
-    }
-    seg.va = va;
-    seg.pa = static_cast<uint64_t>(frames[0]) << 12;
+    seg.va = _view + at * kDmaPageBytes;
+    seg.pa = static_cast<uint64_t>(_pages[at]) << 12;
+    std::memset(seg.va, 0, seg.bytes);
   }
   _mapped = true;
   return true;

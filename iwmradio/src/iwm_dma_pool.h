@@ -241,7 +241,10 @@ public:
   // Whether the locked frames can satisfy every segment in `layout`, using the
   // exact same best-fit allocator as map() (dry run, no mapping side effects).
   bool fits(const RingLayout &layout, std::string &error) const;
-  // Carve a mapped layout out of the locked pages (best fit, largest first).
+  // Carve a layout out of the already-mapped view (best fit, largest first).
+  // remap_view() mapped every frame in physical order, so this only records
+  // each segment's va/pa -- like iwxradio's DmaPool::alloc(), it must NOT call
+  // MapUserPhysicalPages again (a second map of live AWE pages fails).
   bool map(RingLayout &layout, std::string &error);
   // Physical RAM Windows currently has free, in bytes (0 if unknown).
   static uint64_t available_bytes();
