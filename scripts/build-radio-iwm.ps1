@@ -15,10 +15,27 @@ $build = "$repo\build\iwmradio"
 & $tools.CMake -S "$repo\iwmradio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
   "-DCMAKE_CXX_COMPILER=$compiler" -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-& $tools.CMake --build $build
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-& "$build\iwm_selftest.exe"
-if ($LASTEXITCODE -ne 0) { throw 'iwm scaffold self-test failed' }
+$buildLog = Join-Path $build 'iwm-build.log'
+& $tools.CMake --build $build 2> $buildLog
+$buildExit = $LASTEXITCODE
+if (Test-Path $buildLog) {
+  Get-Content -LiteralPath $buildLog | ForEach-Object {
+    $line = [string]$_
+    if ($line -match '(?i)error C\d+|fatal error|error:|FAILED:|undefined reference') {
+      Write-Host "::error::$line"
+    }
+  }
+}
+if ($buildExit -ne 0) { throw "build failed ($buildExit)" }
+& "$build\iwm_selftest.exe" 2> $buildLog
+$testExit = $LASTEXITCODE
+if (Test-Path $buildLog) {
+  Get-Content -LiteralPath $buildLog | ForEach-Object {
+    $line = [string]$_
+    if ($line -match '(?i)^FAIL:|error:') { Write-Host "::error::$line" }
+  }
+}
+if ($testExit -ne 0) { throw 'iwm scaffold self-test failed' }
 
 # Stage 3: place the firmware containers next to the daemon. fetch-deps.ps1
 # downloads them into third_party\firmware-iwm with pinned SHA-256 hashes.
