@@ -119,20 +119,51 @@ int run_fw_bringup(const std::string &firmware_dir) {
   }
 
   // One locked, mapped AWE scratch buffer reused for every firmware chunk.
-  // A real 3165 offers only 8-14 contiguous sub-4GiB pages, so do NOT ask for
-  // a single 128 KiB (32-page) run: upload_section() splits each section into
-  // scratch-sized chunks like itlwm's iwm_firmware_load_sect(). Lock a wider
-  // pool (64 pages) and let the segment planner find one 8-page contiguous run.
+  // A real 3165 offers few contiguous sub-4GiB pages (observed 4-14), so:
+  //   - lock a big scan batch and grow like the production iwx backend, and
+  //   - size the scratch run to the longest contiguous run actually obtained
+  //     (upload_section() splits sections into scratch-sized chunks), so even
+  //     a 1-2 page run can still load the firmware, just with more chunks.
+  const size_t kScanPages = 262144;   // 1 GiB per grow step
+  const size_t kMinGrowPages = 16384; // 64 MiB minimum useful grow step
+  const int kGrowRounds = 12;
   iwm::dma::AweDmaPool pool;
-  const size_t scratch_pages = 8; // 32 KiB, fits observed contiguous runs
-  const size_t pool_pages = 64;   // widen the search, keep only 8 for the run
-  if (!pool.init(pool_pages, scratch_pages, error)) {
+  // min_pages=1: accept whatever low frames the first allocation returns; grow
+  // below adds more and the planner then looks for the longest contiguous run.
+  if (!pool.init(kScanPages, 1, error)) {
     log_line("fw-bringup: AWE scratch pool failed: " + error);
     return 1;
   }
+  auto report_dma = [&](const char *what) {
+    log_line(std::string("fw-bringup: DMA ") + what + ": " +
+             std::to_string(pool.pages_locked()) + " pages, longest run " +
+             std::to_string(pool.longest_run()));
+  };
+  report_dma("locked");
+  // Grow until we have a reasonably long contiguous run (8 pages is plenty:
+  // 32 KiB chunks). Leave Windows at least 1 GiB / 25% of free RAM.
+  for (int round = 0; round < kGrowRounds && pool.longest_run() < 8; ++round) {
+    const uint64_t locked = uint64_t(pool.pages_locked()) * iwm::dma::kDmaPageBytes;
+    const uint64_t avail = iwm::dma::AweDmaPool::available_bytes();
+    const uint64_t reserve = std::max<uint64_t>(1024ULL << 20, (locked + avail) / 4);
+    const uint64_t headroom = avail > reserve ? avail - reserve : 0;
+    const size_t step = static_cast<size_t>(
+        std::min<uint64_t>(kScanPages, headroom / iwm::dma::kDmaPageBytes));
+    if (step < kMinGrowPages) {
+      log_line("fw-bringup: DMA grow: not locking more; Windows has " +
+               std::to_string(avail >> 20) + " MiB free");
+      break;
+    }
+    if (!pool.grow(step, error)) { log_line("fw-bringup: DMA grow: " + error); break; }
+    report_dma("grew");
+  }
+  // Scratch = longest contiguous run, capped at 8 pages (32 KiB). With only a
+  // 1-page run it is 4 KiB -> 8192 chunks for a 32 MiB image; still bounded.
+  const size_t scratch_pages = std::max<size_t>(1, std::min<size_t>(8, pool.longest_run()));
+  log_line("fw-bringup: scratch run = " + std::to_string(scratch_pages) + " page(s)");
   iwm::dma::RingLayout scratch_layout;
   scratch_layout.segments.push_back({"fw-scratch", scratch_pages * iwm::dma::kDmaPageBytes,
-                                     scratch_pages, 1});
+                                     scratch_pages, scratch_pages});
   if (!pool.map(scratch_layout, error)) {
     log_line("fw-bringup: AWE scratch map failed: " + error);
     return 1;
