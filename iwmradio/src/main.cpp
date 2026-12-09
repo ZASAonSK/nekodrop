@@ -118,12 +118,17 @@ int run_hw_probe() {
   // bounded rounds until every ring segment fits a contiguous sub-4 GiB run,
   // always leaving Windows at least 1 GiB / 25% of free RAM.
   const size_t kScanPages   = 262144; // 1 GiB per grow step (locked <1 s)
-  const size_t kMinPages     = 8192;   // 32 MiB initial minimum
   const size_t kMinGrowPages = 16384;  // 64 MiB minimum useful grow step
   const size_t kLastGrowPages = 1024;  // 4 MiB final partial step
   const int    kGrowRounds   = 12;
 
   iwm::dma::RingLayout layout = iwm::dma::plan_ring_layout();
+  // The 7000 series has a 32-bit bus: only sub-4 GiB frames are usable, and a
+  // long-running PC may expose only a few MiB of them (the 3165 machine gave
+  // 553 pages). Do NOT copy iwxradio's 8192-page minimum -- that is for a
+  // 64-bit card. We only need layout.total_pages() to start, then grow() tries
+  // to find longer contiguous runs; a 2-page-fragmented pool falls back below.
+  const size_t kMinPages = layout.total_pages();
   iwm::dma::AweDmaPool pool;
   if (!pool.init(kScanPages, kMinPages, error)) {
     log_line("hw-probe: DMA pool unavailable (" + error + ")");
