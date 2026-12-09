@@ -178,6 +178,21 @@ DRAM_INT_TBL   [0x0A0] = 0x00000000
 
 **未覆盖的部分**：本次抓取因本机未授予「锁定内存页」(`SeLockMemoryPrivilege`) 权限，跳过了 SRAM alive 握手和 DMA 窗口测试（`DMA pool unavailable`）。CSR 偏移校准已完成；alive/ready 时序和 DMA 收发仍停留在离线镜像自检阶段，需在后续阶段授予该权限后单独校准。这不影响当前结论。
 
+### 5.1 启动参数回归检查（add-wifi-card 技能要求）
+
+按仓库自带的 `add-wifi-card` 技能要求，对比了加入 3165 profile **前后** `NekoDropService --dump-radio-launches` 的完整输出（基线 commit `1f607d0` vs 当前分支）：
+
+| 指标 | 结果 |
+|---|---|
+| 基线 active profiles | 33 |
+| 当前 active profiles | 33（未变） |
+| 当前总 profiles | 34（新增 1 个 inactive 3165） |
+| `--selftest`（前 / 后） | 均通过 |
+| launch 矩阵 diff | **删除/修改 0 行**；新增 1537 行，全部属于 `8086:3165` / `nekodrop-radio-iwm.exe` |
+| diff hunk 数 | 1（纯追加 `50721a50722,52258`） |
+
+结论：加入 3165 **没有改变任何已有网卡的启动参数**，逐字节满足技能的回归要求。
+
 ---
 
 ## 6. 还原网卡（务必执行）

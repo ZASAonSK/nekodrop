@@ -6,6 +6,7 @@
 !/.claude/agents/
 /app/*/bin/
 /app/*/obj/
+/_tools/
 
 __pycache__/
 *.pyc
