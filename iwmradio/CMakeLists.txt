@@ -20,7 +20,7 @@ endif()
 # page pool (iwm_dma_pool.cpp). proxy.cpp needs iwx_pci.h and the regproxy
 # IOCTL header from the repo tree; both are header-only.
 add_executable(nekodrop-radio-iwm
-  src/main.cpp src/iwm_proxy.cpp src/iwm_dma_pool.cpp ../iwxradio/src/proxy.cpp)
+  src/main.cpp src/iwm_dma_pool.cpp ../iwxradio/src/proxy.cpp)
 target_include_directories(nekodrop-radio-iwm PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../iwxradio/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/../driver/regproxy")
