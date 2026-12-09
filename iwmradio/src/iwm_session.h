@@ -171,7 +171,7 @@ class IwmRadioSession {
     DmaBuf slots{cmd_slots->va, cmd_slots->pa, cmd_slots->bytes};
     DmaBuf sched2{sched_seg->va, sched_seg->pa, sched_seg->bytes};
     _cmd.reset(new cmd::CommandChannel(_access, ring, slots, sched2,
-                                       &cmd_slots->phys_pages));
+                                       &cmd_slots->phys_pages, kRingEntries));
     _cmd->program_base();
 
     // iwm_run_init_mvm_ucode: BT config -> SF off -> TX antennas -> PHY config.
@@ -394,7 +394,7 @@ class IwmRadioSession {
                     static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
     _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
     fwload::nic_unlock(_access);
-    _tx_cur = (_tx_cur + 1) % cmd::kCmdQueueEntries;
+    _tx_cur = (_tx_cur + 1) % kRingEntries;
     return true;
   }
 
@@ -459,6 +459,13 @@ class IwmRadioSession {
   // instead of reserving 256 pages per queue. The firmware command index / TFD
   // index still use the full 0..255 sequence; only the physical page is reused.
   static constexpr size_t kSlotPages = 8;
+  // The sub-4 GiB pool on the 3165 is heavily fragmented (measured: 698 pages
+  // but longest contiguous run = 6, zero 8-page runs). The TFD rings must be
+  // physically contiguous (the FH engine walks CBBC base + idx), so an 8-page
+  // ring cannot be placed at all. One page holds 32 TFDs and needs only a
+  // single free page -- always available. 32 in-flight commands/TX frames is
+  // ample for a serial monitor client.
+  static constexpr size_t kRingEntries = 32;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
   static const uint8_t kDefaultAddr[6];
@@ -498,16 +505,15 @@ class IwmRadioSession {
     const size_t sched_pages = dma::detail::pages_for(kBcTableBytes);
     _layout.segments.push_back({"sched", sched_pages * kDmaPageBytes,
                                 sched_pages, sched_pages});
-    const size_t ring_pages = dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes);
-    _layout.segments.push_back({"cmd-ring", cmd::kCmdQueueEntries * kTfdBytes,
+    const size_t ring_pages = dma::detail::pages_for(kRingEntries * kTfdBytes);
+    _layout.segments.push_back({"cmd-ring", kRingEntries * kTfdBytes,
                                 ring_pages, ring_pages});
     _layout.segments.push_back({"cmd-slots", kSlotPages * kDmaPageBytes,
                                 kSlotPages, 1});
-    // Monitor injection queue 15: TFD ring (contiguous), plus small reusable
-    // command/scratch page rings (see kSlotPages).
-    _layout.segments.push_back({"tx-ring", cmd::kCmdQueueEntries * kTfdBytes,
-                                dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes),
-                                dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes)});
+    // Monitor injection queue 15: single-page TFD ring (contiguous), plus
+    // small reusable command/scratch page rings (see kSlotPages).
+    _layout.segments.push_back({"tx-ring", kRingEntries * kTfdBytes,
+                                ring_pages, ring_pages});
     _layout.segments.push_back({"tx-slots", kSlotPages * kDmaPageBytes,
                                 kSlotPages, 1});
     _layout.segments.push_back({"tx-scratch", kSlotPages * kDmaPageBytes,

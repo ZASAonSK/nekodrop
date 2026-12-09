@@ -548,9 +548,10 @@ class CommandChannel {
  public:
   CommandChannel(HwAccess &hw, const dma::DmaBuf &cmd_ring,
                  const dma::DmaBuf &cmd_slots, const dma::DmaBuf &sched,
-                 const std::vector<uint64_t> *slot_phys_pages = nullptr)
+                 const std::vector<uint64_t> *slot_phys_pages = nullptr,
+                 unsigned ring_entries = kCmdQueueEntries)
       : _hw(hw), _ring(cmd_ring), _slots(cmd_slots), _sched(sched),
-        _slot_phys(slot_phys_pages) {}
+        _slot_phys(slot_phys_pages), _ring_entries(ring_entries) {}
 
   // Program the command queue's TFD ring base. Called after apm_init, before
   // firmware upload (itlwm iwm_nic_tx_init runs inside iwm_nic_init there).
@@ -615,7 +616,7 @@ class CommandChannel {
     }
     update_sched(idx);
 
-    const unsigned next = (_cur + 1) % kCmdQueueEntries;
+    const unsigned next = (_cur + 1) % _ring_entries;
     const uint32_t doorbell = static_cast<uint32_t>((kCmdQueue << 8) | next);
 
     auto kick = [&]() {
@@ -678,6 +679,7 @@ class CommandChannel {
   dma::DmaBuf _slots;
   dma::DmaBuf _sched;
   const std::vector<uint64_t> *_slot_phys = nullptr; // real per-page PA for slots
+  unsigned _ring_entries = kCmdQueueEntries;         // TFD ring length (power of 2)
   unsigned _cur = 0;
 };
 
