@@ -252,6 +252,9 @@ int main() {
   check(ad0.chosen_tx_entries == 32, "adaptive: zero pages clamped to one");
 
   // --- Next phase: firmware upload plan ---
+  // Re-parse: the corrupt-case checks above deliberately reset `image` to
+  // empty on each rejected parse, so rebuild it from the known-good buffer.
+  check(iwm::parse_firmware(fw, image, error), "re-parse good firmware for upload");
   iwm::upload::UploadPlan plan;
   check(iwm::upload::build_upload_plan(image, plan),
         "upload plan builds from parsed firmware");
