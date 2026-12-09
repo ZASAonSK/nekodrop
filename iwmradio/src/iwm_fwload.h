@@ -39,6 +39,10 @@
 
 namespace iwm::fwload {
 
+// HwAccess lives in the sibling namespace iwm::hw; bring it into scope so the
+// function signatures below can use the unqualified name.
+using hw::HwAccess;
+
 struct BringUpLog {
   std::vector<std::string> lines;
   void add(const std::string &s) { lines.push_back(s); }
