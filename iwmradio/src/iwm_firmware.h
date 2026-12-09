@@ -170,4 +170,13 @@ inline const char *firmware_name_for_device(uint16_t device_id) {
   }
 }
 
+// Load the firmware container matching `device_id` from `dir` into `out`.
+inline bool load_firmware_for(uint16_t device_id, const std::string &dir,
+                              FwImage &out, std::string &error) {
+  const char *name = firmware_name_for_device(device_id);
+  if (!name) { error = "no firmware for device"; return false; }
+  const std::string path = dir.empty() ? std::string(name) : dir + "/" + name;
+  return load_firmware_file(path, out, error);
+}
+
 } // namespace iwm

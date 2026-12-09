@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Firmware bring-up for the Intel 7000-series (3165/3168/7265), ported from
+ * itlwm commit 96ff71e (ItlIwm::iwm_apm_init / iwm_start_fw / iwm_load_firmware_7000 /
+ * iwm_firmware_load_chunk). All device access goes through HwAccess (regproxy
+ * MMIO in --fw-bringup), and each firmware chunk is staged through one DMA-safe
+ * AWE buffer whose physical address is handed to the FH service channel.
+ *
+ * The stages run in the exact hardware order and every stage appends a log
+ * line + records the CSR state, so a real-card run is self-documenting:
+ *   1. ack interrupts; disable master
+ *   2. apm_init: chicken bits, HAP wake, INIT_DONE, wait MAC_CLOCK_READY,
+ *      then (under nic_lock) enable the DMA clock and disable L1-Active
+ *   3. nic_config-ish: clear rfkill handshake bits, enable fwload interrupt
+ *   4. for each SEC_RT/SEC_INIT section: upload in <=128 KiB chunks through
+ *      FH service channel 9 (TFDIB ctrl0/1 + SRAM dst addr), poll TFDB_VALID
+ *   5. release CSR_RESET (ucode starts), wait for CSR_INT alive bit
+ *
+ * This is deliberately NOT a full radio: no RX/TX rings are armed for traffic
+ * and no frames are sent. It proves the card accepts the firmware and reaches
+ * alive/ready -- the gate before a real monitor-mode port can be attempted.
+ */
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "iwm_dma_pool.h"
+#include "iwm_firmware.h"
+#include "iwm_hw.h"
+#include "iwm_regs.h"
+#include "iwm_upload.h"
+
+namespace iwm::fwload {
+
+struct BringUpLog {
+  std::vector<std::string> lines;
+  void add(const std::string &s) { lines.push_back(s); }
+};
+
+// Sanity-check the ported register constants (offline self-test).
+inline bool regs_ok() {
+  using namespace regs;
+  return FH_SRVC_CHNL == 9 && FH_TFDIB_CTRL0_REG(9) == 0x1948 &&
+         FH_SRVC_CHNL_SRAM_ADDR_REG(9) == 0x19C8 &&
+         FH_MEM_TB_MAX_LENGTH == 0x20000 &&
+         HBUS_TARG_PRPH_WADDR == 0x444 && APMG_CLK_EN_REG == 0x3004 &&
+         FH_TCSR_TX_CONFIG_REG(9) == 0x1D00 + 9 * 0x20 &&
+         (FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM == 20);
+}
+
+inline void sleep_us(unsigned us) {
+  std::this_thread::sleep_for(std::chrono::microseconds(us));
+}
+
+// nic_lock: acquire MAC access via CSR_GP_CNTRL MAC_ACCESS_REQ, wait for the
+// hardware to grant it. Mirrors iwm_nic_lock (set MAC_ACCESS_REQ, poll until
+// MAC_CLOCK_READY stays set). Returns false on timeout.
+inline bool nic_lock(HwAccess &hw, unsigned max_polls = 1000) {
+  hw.set_bits(regs::CSR_GP_CNTRL, regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+  for (unsigned i = 0; i < max_polls; ++i) {
+    const uint32_t v = hw.read32(regs::CSR_GP_CNTRL);
+    if ((v & regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY) &&
+        (v & regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ))
+      return true;
+    sleep_us(10);
+  }
+  return false;
+}
+
+inline void nic_unlock(HwAccess &hw) {
+  hw.clear_bits(regs::CSR_GP_CNTRL, regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+}
+
+// PRPH access through the HBUS target window.
+inline void write_prph(HwAccess &hw, uint32_t reg, uint32_t value) {
+  hw.write32(regs::HBUS_TARG_PRPH_WADDR, (reg & 0xFFFF) | regs::PRPH_DWORD_CNT);
+  hw.write32(regs::HBUS_TARG_PRPH_WDAT, value);
+}
+inline uint32_t read_prph(HwAccess &hw, uint32_t reg) {
+  hw.write32(regs::HBUS_TARG_PRPH_RADDR, (reg & 0xFFFF) | regs::PRPH_DWORD_CNT);
+  return hw.read32(regs::HBUS_TARG_PRPH_RDAT);
+}
+inline void set_bits_prph(HwAccess &hw, uint32_t reg, uint32_t bits) {
+  write_prph(hw, reg, read_prph(hw, reg) | bits);
+}
+inline void clear_bits_prph(HwAccess &hw, uint32_t reg, uint32_t bits) {
+  write_prph(hw, reg, read_prph(hw, reg) & ~bits);
+}
+inline void set_bits_mask_prph(HwAccess &hw, uint32_t reg, uint32_t bits, uint32_t mask) {
+  write_prph(hw, reg, (read_prph(hw, reg) & mask) | bits);
+}
+
+struct Result {
+  enum Stage { Idle, ApmDone, FwLoaded, Alive, Ready, Failed } stage = Idle;
+  bool ok() const { return stage == Ready; }
+  std::string error;
+  BringUpLog log;
+};
+
+// Minimal apm_init: everything reachable with CSR + PRPH MMIO (no DMA rings).
+inline bool apm_init(HwAccess &hw, BringUpLog &log, std::string &error) {
+  using namespace regs;
+  hw.set_bits(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_DIS_L0S_EXIT_TIMER);
+  hw.set_bits(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX);
+  hw.set_bits(CSR_DBG_HPET_MEM_REG, CSR_DBG_HPET_MEM_VAL);
+  hw.set_bits(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_HAP_WAKE_L1A);
+  hw.set_bits(CSR_GIO_REG, CSR_GIO_REG_L0S_DISABLED);
+  log.add("apm: chicken bits + HAP wake + L0S disable written");
+
+  hw.set_bits(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+  bool clock = false;
+  for (unsigned i = 0; i < 25000; ++i) {
+    if (hw.read32(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY) {
+      clock = true;
+      break;
+    }
+    if ((i % 1000) == 0) sleep_us(10);
+  }
+  log.add("apm: after INIT_DONE, CSR_GP_CNTRL=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", hw.read32(CSR_GP_CNTRL)); return std::string(b); }());
+  if (!clock) {
+    error = "MAC_CLOCK_READY timeout after INIT_DONE";
+    return false;
+  }
+  log.add("apm: MAC_CLOCK_READY ok");
+
+  // 7000-series: enable DMA clock and disable L1-Active (under NIC lock).
+  if (nic_lock(hw)) {
+    write_prph(hw, APMG_CLK_EN_REG, APMG_CLK_VAL_DMA_CLK_RQT);
+    nic_unlock(hw);
+    sleep_us(20);
+    set_bits_prph(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
+    if (nic_lock(hw)) {
+      write_prph(hw, APMG_RTC_INT_STT_REG, APMG_RTC_INT_STT_RFKILL);
+      nic_unlock(hw);
+    }
+    // 7000 power source + early-power-off reset workaround.
+    set_bits_mask_prph(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_PWR_SRC_VMAIN,
+                       ~APMG_PS_CTRL_MSK_PWR_SRC);
+    set_bits_mask_prph(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS,
+                       ~APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS);
+    log.add("apm: DMA clock enabled, L1-Active disabled (7000-series)");
+  } else {
+    log.add("apm: WARNING nic_lock failed for DMA-clock step");
+  }
+  hw.set_bits(CSR_MAC_SHADOW_REG_CTRL, 0x800fffff);
+  return true;
+}
+
+// Upload one firmware section (destination = fws_devoff, payload = the bytes
+// after the leading 4-byte offset word), chunked to 128 KiB. `scratch` is one
+// locked AWE page-backed buffer; its `pa` is reused for every chunk.
+inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
+                           uint32_t dst_addr, const dma::DmaBuf &scratch,
+                           BringUpLog &log, std::string &error) {
+  using namespace regs;
+  // itlwm caps a single descriptor at FH_MEM_TB_MAX_LENGTH (128 KiB), but a
+  // 3165 typically offers only 8-14 contiguous sub-4GiB pages. Our scratch is
+  // one contiguous AWE run, so chunk to min(scratch, TB max) and loop. This is
+  // the same shape as itlwm's iwm_firmware_load_sect().
+  const size_t chunk_cap = static_cast<size_t>(
+      std::min<uint64_t>(scratch.size, FH_MEM_TB_MAX_LENGTH));
+  if (chunk_cap == 0) { error = "fw scratch buffer is empty"; return false; }
+  const size_t chunk = std::min(chunk_cap, len);
+  const uint64_t pa = scratch.pa;
+  for (size_t offset = 0; offset < len; offset += chunk) {
+    const uint32_t take = static_cast<uint32_t>(std::min<size_t>(chunk, len - offset));
+    const uint32_t addr = dst_addr + static_cast<uint32_t>(offset);
+    std::memcpy(scratch.va, data + offset, take);
+
+    if (addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END)
+      set_bits_prph(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE);
+
+    if (!nic_lock(hw)) { error = "nic_lock failed before fw chunk"; return false; }
+    hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(FH_SRVC_CHNL),
+               FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE);
+    hw.write32(FH_SRVC_CHNL_SRAM_ADDR_REG(FH_SRVC_CHNL), addr);
+    hw.write32(FH_TFDIB_CTRL0_REG(FH_SRVC_CHNL),
+               static_cast<uint32_t>(pa & FH_MEM_TFDIB_DRAM_ADDR_LSB_MSK));
+    hw.write32(FH_TFDIB_CTRL1_REG(FH_SRVC_CHNL),
+               static_cast<uint32_t>((pa >> 32) << FH_MEM_TFDIB_REG1_ADDR_BITSHIFT) | take);
+    hw.write32(FH_TCSR_CHNL_TX_BUF_STS_REG(FH_SRVC_CHNL),
+               (1u << FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM) |
+               (1u << FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX) |
+               FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID);
+    hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(FH_SRVC_CHNL),
+               FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE |
+               FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE |
+               FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD);
+    nic_unlock(hw);
+
+    // Poll for completion: TFDB_VALID clears when the FH engine has consumed
+    // the buffer. This is exactly what the interrupt handler observes.
+    bool done = false;
+    for (unsigned i = 0; i < 200000; ++i) {
+      const uint32_t st = hw.read32(FH_TCSR_CHNL_TX_BUF_STS_REG(FH_SRVC_CHNL));
+      if ((st & FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID) == 0) { done = true; break; }
+      if ((i % 1000) == 0) sleep_us(10);
+    }
+    if (!done) {
+      error = "fw chunk timeout at dst=0x" + std::to_string(addr);
+      return false;
+    }
+    log.add("fw: chunk dst=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", addr); return std::string(b); }() +
+            " len=" + std::to_string(take) + " ok");
+
+    if (addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END)
+      clear_bits_prph(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE);
+  }
+  return true;
+}
+
+// Top-level staged bring-up. `scratch` must be a locked, mapped DMA buffer of
+// at least FH_MEM_TB_MAX_LENGTH bytes supplied by the caller (AWE pool).
+inline Result bring_up(HwAccess &hw, const FwImage &image,
+                       const dma::DmaBuf &scratch) {
+  using namespace regs;
+  Result r;
+  std::string &error = r.error;
+
+  // 1. Quiesce: ack all interrupts, stop master.
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.clear_bits(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+  r.log.add("init: CSR_INT acked, master stopped");
+  sleep_us(50);
+
+  // 2. apm_init -> MAC_CLOCK_READY.
+  if (!apm_init(hw, r.log, error)) { r.stage = Result::Failed; return r; }
+  r.stage = Result::ApmDone;
+
+  // 3. start_fw preamble: ack, clear rfkill handshake, enable fwload IRQ.
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_DRV_GP1_CMD_BLOCKED);
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.write32(CSR_INT_MASK, CSR_INT_BIT_FH_TX); // iwm_enable_fwload_interrupt (non-MSIX)
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+  r.log.add("start_fw: rfkill bits cleared, fwload interrupt enabled");
+
+  // 4. Upload SEC_RT / SEC_INIT. Each TLV payload starts with a 4-byte device
+  // load offset (fws_devoff); the rest is the section data.
+  size_t uploaded = 0;
+  for (const auto &t : image.tlvs) {
+    const bool is_section =
+        t.type == static_cast<uint32_t>(UcodeTlv::SecRt) ||
+        t.type == static_cast<uint32_t>(UcodeTlv::SecInit);
+    if (!is_section || t.length < 4 || t.payload == nullptr) continue;
+    uint32_t dst = 0;
+    std::memcpy(&dst, t.payload, 4);
+    const uint8_t *body = reinterpret_cast<const uint8_t *>(t.payload) + 4;
+    const size_t body_len = t.length - 4;
+    r.log.add(std::string("fw: ") + (t.type == static_cast<uint32_t>(UcodeTlv::SecRt) ? "SEC_RT" : "SEC_INIT") +
+              " devoff=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", dst); return std::string(b); }() +
+              " bytes=" + std::to_string(body_len));
+    // Sections may be larger than the scratch run: upload_section() splits
+    // them into scratch-sized chunks, exactly as iwm_firmware_load_sect() does.
+    if (!upload_section(hw, body, body_len, dst, scratch, r.log, error)) {
+      r.stage = Result::Failed; return r;
+    }
+    uploaded += body_len;
+  }
+  if (!uploaded) { error = "no SEC_RT/SEC_INIT section uploaded"; r.stage = Result::Failed; return r; }
+  r.stage = Result::FwLoaded;
+
+  // 5. Release reset: the ucode boots and drives MAC_CLOCK_READY/ALIVE.
+  hw.write32(CSR_RESET, 0);
+  r.log.add("fw: CSR_RESET released (ucode start)");
+  sleep_us(1000);
+
+  // 6. Wait for ALIVE interrupt bit (uCode writes alive response to SRAM).
+  bool alive = false;
+  for (unsigned i = 0; i < 50000; ++i) {
+    if (hw.read32(CSR_INT) & CSR_INT_BIT_ALIVE) { alive = true; break; }
+    if ((i % 1000) == 0) sleep_us(10);
+  }
+  char gp[16]; std::snprintf(gp, sizeof(gp), "%08X", hw.read32(CSR_GP_CNTRL));
+  r.log.add(std::string("alive: CSR_INT=0x") + [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", hw.read32(CSR_INT)); return std::string(b); }() +
+            " CSR_GP_CNTRL=0x" + gp);
+  if (!alive) { error = "ALIVE interrupt timeout after firmware load"; r.stage = Result::Failed; return r; }
+  r.stage = Result::Alive;
+
+  // 7. Ready = parse the alive response from the shared SRAM window (the
+  // caller supplies it via set_sram_window before calling bring_up).
+  uint8_t raw[44] = {};
+  if (!hw.read_sram(regs::ALIVE_OFF, raw, sizeof(raw))) {
+    error = "cannot read alive response from SRAM window"; r.stage = Result::Failed; return r;
+  }
+  hw::AliveInfo ai;
+  if (!hw::parse_alive(raw, sizeof(raw), ai, error)) { r.stage = Result::Failed; return r; }
+  r.log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
+            std::to_string(ai.api_minor));
+  r.stage = Result::Ready;
+  return r;
+}
+
+} // namespace iwm::fwload

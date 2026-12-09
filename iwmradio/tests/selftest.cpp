@@ -9,6 +9,7 @@
 
 #include "iwm_device.h"
 #include "iwm_dma_pool.h"
+#include "iwm_fwload.h"
 #include "iwm_upload.h"
 #include "iwm_probe.h"
 
@@ -290,6 +291,24 @@ int main() {
           "seg planner: count_runs sees 8-page runs");
     check(iwm::dma::detail::count_runs(fragmented, 8) == 0,
           "seg planner: count_runs sees no 8-page runs when fragmented");
+  }
+
+  // --- Firmware bring-up helpers (offline) ---
+  // PRPH access encodes register in bits 0-15 and dword count (3) in bits 24-25.
+  check(iwm::fwload::regs_ok(), "fwload: register constants sane");
+  {
+    iwm::hw::MemoryHwAccess mem;
+    // Simulate a card where setting INIT_DONE makes MAC_CLOCK_READY appear.
+    mem.set_auto_clock(true);
+    std::string ferr;
+    iwm::fwload::BringUpLog blog;
+    check(iwm::fwload::apm_init(mem, blog, ferr),
+          "fwload: apm_init reaches MAC_CLOCK_READY on simulated card");
+    check(blog.lines.size() >= 2, "fwload: apm_init logs each stage");
+    // With no clock response, apm_init must fail rather than hang.
+    iwm::hw::MemoryHwAccess dead;
+    check(!iwm::fwload::apm_init(dead, blog, ferr),
+          "fwload: apm_init fails cleanly when clock never ready");
   }
 
   // --- Next phase: firmware upload plan ---

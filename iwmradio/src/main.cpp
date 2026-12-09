@@ -19,6 +19,8 @@
 
 #include "iwm_device.h"
 #include "iwm_dma_pool.h"
+#include "iwm_firmware.h"
+#include "iwm_fwload.h"
 #include "iwm_proxy.h"
 #include "iwm_probe.h"
 #include "pipe_server.h"
@@ -43,6 +45,7 @@ struct Options {
   bool scaffold = false;
   bool hw_skeleton = false;
   bool hw_probe = false;
+  bool fw_bringup = false;
   bool verbose = false;
 };
 
@@ -68,6 +71,8 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.hw_skeleton = true;
     } else if (std::strcmp(a, "--hw-probe") == 0) {
       o.hw_probe = true;
+    } else if (std::strcmp(a, "--fw-bringup") == 0) {
+      o.fw_bringup = true;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -75,6 +80,77 @@ bool parse_options(int argc, char **argv, Options &o) {
     }
   }
   return true;
+}
+
+// --fw-bringup: one-shot staged firmware bring-up on a real bound card. Loads
+// the 7265/3168 firmware, walks apm_init -> firmware upload -> ucode start ->
+// alive/ready, logging every stage's CSR state. This is the gate before a real
+// monitor-mode port: it proves the card accepts its firmware. It does NOT start
+// the radio pipe or transmit frames.
+int run_fw_bringup(const std::string &firmware_dir) {
+  log_line("fw-bringup: opening register proxy (driver must be bound to the card)");
+  RegProxy proxy;
+  std::string error;
+  if (!proxy.open(error)) {
+    log_line("fw-bringup: regproxy open failed: " + error);
+    return 1;
+  }
+  log_line("fw-bringup: card vendor=" + iwm::probe::hex32(proxy.vendor()) +
+           " device=" + iwm::probe::hex32(proxy.device()));
+  if (!iwm::regs::supported_device(proxy.device())) {
+    log_line("fw-bringup: bound card is not a supported 7000-series");
+    return 1;
+  }
+
+  // Load and parse the firmware container for this device.
+  iwm::FwImage image;
+  if (!iwm::load_firmware_for(proxy.device(), firmware_dir, image, error)) {
+    log_line("fw-bringup: firmware load failed: " + error);
+    return 1;
+  }
+  log_line("fw-bringup: firmware " + image.human + " api=" +
+           std::to_string(image.version.api) + " tlvs=" +
+           std::to_string(image.tlv_count()));
+
+  iwm::hw::ProxyHwAccess access(proxy);
+  if (!access.open(error) || !access.arm_close_ops(error)) {
+    log_line("fw-bringup: HwAccess setup failed: " + error);
+    return 1;
+  }
+
+  // One locked, mapped AWE scratch buffer reused for every firmware chunk.
+  // A real 3165 offers only 8-14 contiguous sub-4GiB pages, so do NOT ask for
+  // a single 128 KiB (32-page) run: upload_section() splits each section into
+  // scratch-sized chunks like itlwm's iwm_firmware_load_sect(). Lock a wider
+  // pool (64 pages) and let the segment planner find one 8-page contiguous run.
+  iwm::dma::AweDmaPool pool;
+  const size_t scratch_pages = 8; // 32 KiB, fits observed contiguous runs
+  const size_t pool_pages = 64;   // widen the search, keep only 8 for the run
+  if (!pool.init(pool_pages, scratch_pages, error)) {
+    log_line("fw-bringup: AWE scratch pool failed: " + error);
+    return 1;
+  }
+  iwm::dma::RingLayout scratch_layout;
+  scratch_layout.segments.push_back({"fw-scratch", scratch_pages * iwm::dma::kDmaPageBytes,
+                                     scratch_pages, 1});
+  if (!pool.map(scratch_layout, error)) {
+    log_line("fw-bringup: AWE scratch map failed: " + error);
+    return 1;
+  }
+  const iwm::dma::DmaBuf scratch{
+      scratch_layout.segments[0].va, scratch_layout.segments[0].pa,
+      scratch_layout.segments[0].bytes};
+
+  // Point the shared SRAM window at the same page: a real uCode writes its
+  // alive response into host DRAM, which regproxy reads through this window.
+  access.set_sram_window(scratch.va, iwm::dma::kDmaPageBytes);
+
+  iwm::fwload::Result r = iwm::fwload::bring_up(access, image, scratch);
+  for (const auto &line : r.log.lines) log_line(line);
+  log_line("fw-bringup: stage=" + std::to_string(static_cast<int>(r.stage)) +
+           " result=" + (r.ok() ? "READY" : "NOT READY"));
+  if (!r.ok()) log_line("fw-bringup: " + r.error);
+  return r.ok() ? 0 : 1;
 }
 
 // --hw-probe: one-shot, read-mostly diagnostic against a real card. Opens the
@@ -225,16 +301,26 @@ int main(int argc, char **argv) {
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
                  "usage: %s <channel> [--width 20|40|80] [--country XX] "
-                 "[--firmware DIR] [--scaffold] [--hw-skeleton] [--hw-probe] [--verbose]\n"
+                 "[--firmware DIR] [--scaffold] [--hw-skeleton] [--hw-probe] [--fw-bringup] [--verbose]\n"
                  "  --scaffold runs the pipe without hardware (tests only)\n"
                  "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n"
-                 "  --hw-probe  one-shot read-only diagnostic on a real bound card\n",
+                 "  --hw-probe  one-shot read-only diagnostic on a real bound card\n"
+                 "  --fw-bringup staged firmware upload + alive on a real bound card (needs --firmware)\n",
                  argv[0]);
     return 2;
   }
-  if (opt.hw_probe && (opt.scaffold || opt.hw_skeleton)) {
-    std::fprintf(stderr, "--hw-probe cannot be combined with --scaffold/--hw-skeleton\n");
+  const int exclusive = (opt.hw_probe ? 1 : 0) + (opt.fw_bringup ? 1 : 0) +
+                        (opt.scaffold ? 1 : 0) + (opt.hw_skeleton ? 1 : 0);
+  if (exclusive > 1) {
+    std::fprintf(stderr, "--hw-probe/--fw-bringup/--scaffold/--hw-skeleton are mutually exclusive\n");
     return 2;
+  }
+  if (opt.fw_bringup) {
+    if (opt.firmware_dir.empty()) {
+      std::fprintf(stderr, "--fw-bringup requires --firmware DIR\n");
+      return 2;
+    }
+    return run_fw_bringup(opt.firmware_dir);
   }
   if (opt.hw_probe) return run_hw_probe();
   SetConsoleCtrlHandler(on_console, TRUE);

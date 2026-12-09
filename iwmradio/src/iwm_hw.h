@@ -264,8 +264,15 @@ public:
     return it == _regs.end() ? 0u : it->second;
   }
   void write32(uint32_t offset, uint32_t value) override {
-    _regs[offset & ~uint32_t(3)] = value;
+    offset &= ~uint32_t(3);
+    if (_auto_clock && offset == regs::CSR_GP_CNTRL) {
+      // Simulate hardware: once INIT_DONE is set, the MAC clock comes ready.
+      if (value & regs::CSR_GP_CNTRL_REG_FLAG_INIT_DONE)
+        value |= regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
+    }
+    _regs[offset] = value;
   }
+  void set_auto_clock(bool on) { _auto_clock = on; }
   void write8(uint32_t offset, uint8_t value) override {
     const uint32_t a = offset & ~uint32_t(3);
     const unsigned shift = (offset & 3u) * 8;
@@ -310,6 +317,7 @@ private:
   bool _open = false;
   std::unordered_map<uint32_t, uint32_t> _regs;
   std::vector<uint8_t> _sram;
+  bool _auto_clock = false;
 };
 
 } // namespace iwm::hw

@@ -29,6 +29,14 @@ namespace iwm::dma {
 
 constexpr size_t kDmaPageBytes = 4096;
 
+// One CPU-addressable, physically-backed DMA buffer (user view + bus address).
+struct DmaBuf {
+  uint8_t *va = nullptr;
+  uint64_t pa = 0;
+  size_t size = 0;
+  explicit operator bool() const { return va != nullptr; }
+};
+
 // One physically-contiguous DMA segment carved out of the page pool.
 struct DmaSegment {
   const char *name = "";

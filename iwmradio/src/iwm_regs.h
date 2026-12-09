@@ -43,7 +43,7 @@ constexpr uint32_t CSR_DRAM_INT_TBL_REG = 0x0A0;   // DRAM interrupt table (aliv
 // CSR bit fields used by the bring-up handshake.
 constexpr uint32_t CSR_INT_BIT_ALIVE    = 1u << 0;  // uCode is alive
 constexpr uint32_t CSR_INT_BIT_FH_RX    = 1u << 3;
-constexpr uint32_t CSR_INT_BIT_FH_TX    = 1u << 7;
+constexpr uint32_t CSR_INT_BIT_FH_TX    = 1u << 27; // 7000-series (if_iwmreg.h); was wrongly 1<<7
 constexpr uint32_t CSR_INT_BIT_SW_ERR   = 1u << 11;
 constexpr uint32_t CSR_INT_BIT_HW_ERR   = 1u << 9;
 constexpr uint32_t CSR_MBOX_SET_REG_OS_ALIVE = 0x20; // driver tells uCode it is alive
@@ -53,6 +53,47 @@ constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ  = 0x00000008;
 constexpr uint32_t CSR_RESET_REG_FLAG_MASTER_DISABLED    = 0x00000004;
 constexpr uint32_t CSR_RESET_REG_FLAG_STOP_MASTER        = 0x00000040;
 constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET           = 0x00000800;
+
+// apm_init / nic_config CSR registers (if_iwmreg.h, 7000-series).
+constexpr uint32_t CSR_GIO_CHICKEN_BITS = 0x100;
+constexpr uint32_t CSR_GIO_CHICKEN_BITS_DIS_L0S_EXIT_TIMER = 0x20000000;
+constexpr uint32_t CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX      = 0x00800000;
+constexpr uint32_t CSR_DBG_HPET_MEM_REG  = 0x240;
+constexpr uint32_t CSR_DBG_HPET_MEM_VAL  = 0xFFFF0000;
+constexpr uint32_t CSR_HW_IF_CONFIG_HAP_WAKE_L1A = 0x00080000;
+constexpr uint32_t CSR_GIO_REG           = 0x03C;
+constexpr uint32_t CSR_GIO_REG_L0S_DISABLED = 0x00000002;
+constexpr uint32_t CSR_UCODE_DRV_GP1_CLR = 0x05C;
+constexpr uint32_t CSR_UCODE_SW_BIT_RFKILL = 0x00000002;
+constexpr uint32_t CSR_UCODE_DRV_GP1_CMD_BLOCKED = 0x00000004;
+constexpr uint32_t CSR_MAC_SHADOW_REG_CTRL = 0x0A8;
+constexpr uint32_t HOST_INT_TIMEOUT_DEF  = 0x40;
+
+// Internal peripheral (PRPH) access through the HBUS target window: write the
+// address (bits 0-15 = reg, bits 24-25 = byte-count-1) then read/write data.
+constexpr uint32_t HBUS_BASE = 0x400;
+constexpr uint32_t HBUS_TARG_PRPH_WADDR = HBUS_BASE + 0x044;
+constexpr uint32_t HBUS_TARG_PRPH_RADDR = HBUS_BASE + 0x048;
+constexpr uint32_t HBUS_TARG_PRPH_WDAT  = HBUS_BASE + 0x04C;
+constexpr uint32_t HBUS_TARG_PRPH_RDAT  = HBUS_BASE + 0x050;
+constexpr uint32_t PRPH_DWORD_CNT = 3u << 24; // (#bytes - 1) = 3 for a dword
+// APMG peripheral registers (PRPH_BASE=0, APMG_BASE=0x3000).
+constexpr uint32_t APMG_CLK_EN_REG        = 0x3004;
+constexpr uint32_t APMG_CLK_VAL_DMA_CLK_RQT = 0x00000200;
+constexpr uint32_t APMG_PCIDEV_STT_REG    = 0x3010;
+constexpr uint32_t APMG_PCIDEV_STT_L1_ACT_DIS = 0x00000800;
+constexpr uint32_t APMG_RTC_INT_STT_REG   = 0x301C;
+constexpr uint32_t APMG_RTC_INT_STT_RFKILL = 0x10000000;
+constexpr uint32_t APMG_PS_CTRL_REG       = 0x300C;
+constexpr uint32_t APMG_PS_CTRL_PWR_SRC_VMAIN = 0x00000000;
+constexpr uint32_t APMG_PS_CTRL_MSK_PWR_SRC  = 0x03000000;
+constexpr uint32_t APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS = 0x00400000;
+
+// Extended SRAM window for firmware sections above 0x40000 (LMPM_CHICK prph).
+constexpr uint32_t LMPM_CHICK = 0xA01FF8;
+constexpr uint32_t LMPM_CHICK_EXTENDED_ADDR_SPACE = 0x01;
+constexpr uint32_t FW_MEM_EXTENDED_START = 0x40000;
+constexpr uint32_t FW_MEM_EXTENDED_END   = 0x57FFF;
 
 // ---- FH (flow handler) memory -- IWM_FH_MEM_LOWER_BOUND = 0x1000 ----
 constexpr uint32_t FH_MEM_LOWER_BOUND = 0x1000;
@@ -107,12 +148,32 @@ constexpr uint32_t FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL   = 0x80000000;
 constexpr unsigned RX_RB_TIMEOUT = 0x11;
 
 // TX config register (TCSR) bit fields / values.
-constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE = 0x00000008;
-constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE   = 0x80000000;
-constexpr uint32_t FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID  = 0x00000003;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE  = 0x00000008;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE = 0x00000000;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE    = 0x80000000;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE     = 0x00000000;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD   = 0x00100000;
+constexpr uint32_t FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID   = 0x00000003;
+constexpr unsigned  FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM = 20;
+constexpr unsigned  FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX = 12;
+
+// Firmware upload through the FH service channel (iwm_firmware_load_chunk).
+// The driver writes the firmware bytes into an AWE/DMA buffer, points the TFDIB
+// at it, sets the destination SRAM address, then kicks the channel; completion
+// is signalled by TFDB_VALID clearing, which user mode can POLL via regproxy.
+constexpr uint32_t FH_TFDIB_LOWER_BOUND  = FH_MEM_LOWER_BOUND + 0x900; // 0x1900
+constexpr uint32_t FH_SRVC_LOWER_BOUND   = FH_MEM_LOWER_BOUND + 0x9C8; // 0x19C8
+constexpr uint32_t FH_MEM_TFDIB_DRAM_ADDR_LSB_MSK = 0xFFFFFFFF;
+constexpr unsigned  FH_MEM_TFDIB_REG1_ADDR_BITSHIFT = 28;
+constexpr uint32_t FH_MEM_TB_MAX_LENGTH = 0x20000; // 128 KiB max descriptor
+constexpr unsigned  FH_SRVC_CHNL = 9; // firmware upload service channel
+inline uint32_t FH_SRVC_CHNL_SRAM_ADDR_REG(unsigned ch) {
+  return FH_SRVC_LOWER_BOUND + (ch - FH_SRVC_CHNL) * 4;
+}
+inline uint32_t FH_TFDIB_CTRL0_REG(unsigned ch) { return FH_TFDIB_LOWER_BOUND + 8 * ch; }
+inline uint32_t FH_TFDIB_CTRL1_REG(unsigned ch) { return FH_TFDIB_LOWER_BOUND + 8 * ch + 4; }
 
 // RX/TX service channels and queue numbering (legacy, non-DQA).
-constexpr unsigned FH_SRVC_CHNL     = 9;
 constexpr unsigned CMD_QUEUE        = 9;
 constexpr unsigned AUX_QUEUE        = 15;
 constexpr unsigned OFFCHANNEL_QUEUE = 8;
