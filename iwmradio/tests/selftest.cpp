@@ -633,13 +633,14 @@ int main() {
                                pc, e) &&
               pc.doorbell == ((15u << 8) | 7u) &&
               pc.bc_ent == (0x2000u | ((24u + 8u) / 4u)) &&
-              slot[0] == 0x1c && slot[3] == 15 && slot[6] == 7,
+              slot[0] == 0x1c && slot[3] == 15 && slot[2] == 7,
           "cmd: TX_CMD encoded on monitor queue with narrow header");
-    check(slot[4 + 16] == 2 && slot[4 + 20] == 3 &&
+    check(slot[4 + 16] == 2 && slot[4 + 49] == 3 && slot[4 + 50] == 3 &&
               slot[4 + 51] == 8,
           "cmd: TX_CMD uses monitor station and retry limits");
-    const uint16_t hi = tfd[iwm::dma::kTfdBytes + 9];
-    check(tfd[iwm::dma::kTfdBytes + 2] == 0x10 && hi == ((20 << 4) >> 8),
+    const size_t tfd_off = 7 * iwm::dma::kTfdBytes;
+    const uint16_t hi = tfd[tfd_off + 9];
+    check(tfd[tfd_off + 2] == 0x10 && hi == ((20 << 4) >> 8),
           "cmd: TX TFD TB0 carries first 20 bytes");
   }
 
