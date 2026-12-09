@@ -244,6 +244,11 @@ constexpr uint32_t SCD_BASE = 0xA02C00;
 constexpr uint32_t SCD_SRAM_BASE_ADDR = SCD_BASE + 0x000;
 constexpr uint32_t SCD_DRAM_BASE_ADDR = SCD_BASE + 0x008;
 constexpr uint32_t SCD_TXFACT         = SCD_BASE + 0x010;
+// SCD_GP_CTRL (Linux iwl-prph.h): iwl_pcie_tx_init sets AUTO_ACTIVE_MODE, and
+// ENABLE_31_QUEUES on families with more than 20 queues (7000 has 31).
+constexpr uint32_t SCD_GP_CTRL                   = SCD_BASE + 0x1A8;
+constexpr uint32_t SCD_GP_CTRL_ENABLE_31_QUEUES  = 1u << 0;
+constexpr uint32_t SCD_GP_CTRL_AUTO_ACTIVE_MODE  = 1u << 18;
 constexpr uint32_t SCD_EN_CTRL        = SCD_BASE + 0x254;
 constexpr uint32_t SCD_CHAINEXT_EN    = SCD_BASE + 0x244;
 constexpr uint32_t SCD_AGGR_SEL       = SCD_BASE + 0x248;

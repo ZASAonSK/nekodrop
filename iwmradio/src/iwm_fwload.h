@@ -547,7 +547,7 @@ inline bool upload_ucode(HwAccess &hw, const FwImage &image, UcodeType type,
 // once for the INIT image and again after iwm_stop_device for the REGULAR
 // image (itlwm iwm_init_hw does exactly this).
 inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
-                     uint64_t cmd_ring_pa = 0) {
+                     uint64_t cmd_ring_pa = 0, uint64_t kw_pa = 0) {
   using namespace regs;
   hw.write32(CSR_INT, 0xFFFFFFFF);
   hw.clear_bits(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
@@ -561,12 +561,31 @@ inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
   sleep_us(5000);
   log.add("hw: CSR_RESET SW_RESET issued");
   if (!apm_init(hw, log, error)) return false;
+  // iwm_nic_tx_init / iwl_pcie_tx_init: deactivate the scheduler and give the
+  // FH its keep-warm page before any ucode runs. The KW address was never
+  // programmed, leaving the FH pointed at physical 0.
+  if (nic_lock(hw)) {
+    write_prph(hw, SCD_TXFACT, 0);
+    nic_unlock(hw);
+  }
+  if (kw_pa) {
+    hw.write32(FH_KW_MEM_ADDR_REG, static_cast<uint32_t>(kw_pa >> 4));
+    char b[64];
+    std::snprintf(b, sizeof(b), "nic: keep-warm page KW=0x%08X", static_cast<uint32_t>(kw_pa >> 4));
+    log.add(b);
+  }
   if (cmd_ring_pa) {
     hw.write32(FH_MEM_CBBC_QUEUE(9),
                static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu));
     log.add("nic: command queue 9 CBBC=0x" +
             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
                   static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
+  }
+  if (set_bits_prph_locked(hw, SCD_GP_CTRL,
+                           SCD_GP_CTRL_AUTO_ACTIVE_MODE | SCD_GP_CTRL_ENABLE_31_QUEUES)) {
+    char b[64];
+    std::snprintf(b, sizeof(b), "nic: SCD_GP_CTRL=0x%08X", read_prph_locked(hw, SCD_GP_CTRL));
+    log.add(b);
   }
   return true;
 }
@@ -787,10 +806,11 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
                        const dma::DmaBuf &scratch,
                        const RxAliveRing *rx_ring = nullptr,
                        uint64_t cmd_ring_pa = 0,
-                       UcodeType type = UcodeType::All) {
+                       UcodeType type = UcodeType::All,
+                       uint64_t kw_pa = 0) {
   Result r;
   BringUpLog &log = r.log;
-  if (!start_hw(hw, log, r.error, cmd_ring_pa)) {
+  if (!start_hw(hw, log, r.error, cmd_ring_pa, kw_pa)) {
     r.stage = Result::Failed;
     return r;
   }

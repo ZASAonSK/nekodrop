@@ -139,6 +139,9 @@ class IwmRadioSession {
     _rx.rb_count = kRxRingEntries;
     const DmaSegment *cmd_ring_seg = seg("cmd-ring");
     uint64_t cmd_ring_pa = cmd_ring_seg && cmd_ring_seg->mapped() ? cmd_ring_seg->pa : 0;
+    const DmaSegment *kw_seg = seg("kw");
+    if (kw_seg && kw_seg->va) std::memset(kw_seg->va, 0, kw_seg->bytes);
+    _kw_pa = kw_seg && kw_seg->mapped() ? kw_seg->pa : 0;
 
     // Stage 1: load the INIT ucode. itlwm always starts hardware once with
     // INIT, runs a short calibration command sequence, then stops/restarts and
@@ -146,7 +149,7 @@ class IwmRadioSession {
     // the card in INIT state: it accepted TX_ANT but rejected PHY_CONTEXT with
     // REPLY_ERROR/UNKNOWN_CMD, so no 802.11 frames ever reached the RX ring.
     fwload::Result r = fwload::bring_up(_access, _image, _scratch, &_rx,
-                                        cmd_ring_pa, fwload::UcodeType::Init);
+                                        cmd_ring_pa, fwload::UcodeType::Init, _kw_pa);
     for (const auto &line : r.log.lines) L(line);
     if (!r.ok()) { error = "INIT bring_up: " + r.error; L(error); return false; }
     L("INIT ucode ALIVE/READY ok");
@@ -197,7 +200,7 @@ class IwmRadioSession {
     fwload::stop_device(_access, stop_log);
     for (const auto &line : stop_log.lines) L(line);
     fwload::BringUpLog rt_log;
-    if (!fwload::start_hw(_access, rt_log, error, cmd_ring_pa)) {
+    if (!fwload::start_hw(_access, rt_log, error, cmd_ring_pa, _kw_pa)) {
       for (const auto &line : rt_log.lines) L(line);
       L("REGULAR start_hw failed: " + error); return false;
     }
@@ -509,6 +512,7 @@ class IwmRadioSession {
     // a single page suffices; no contiguity requirement. Only sched (SCD
     // base+offset) and cmd-ring (TFD indexed by base+idx) need contiguous runs.
     _layout.segments.push_back({"fw-scratch", kDmaPageBytes, 1, 1});
+    _layout.segments.push_back({"kw", kDmaPageBytes, 1, 1}); // FH keep-warm page
     _layout.segments.push_back({"rx-rbd", kRxRb * kRxRbdBytes,
                                 dma::detail::pages_for(kRxRb * kRxRbdBytes), 1});
     _layout.segments.push_back({"rx-status", kDmaPageBytes, 1, 1});
@@ -562,6 +566,7 @@ class IwmRadioSession {
   AweDmaPool _pool;
   RingLayout _layout;
   DmaBuf _scratch;
+  uint64_t _kw_pa = 0; // FH keep-warm page (FH_KW_MEM_ADDR_REG)
   fwload::RxAliveRing _rx;
   std::unique_ptr<cmd::CommandChannel> _cmd;
   std::unordered_set<uint64_t> _seen;
