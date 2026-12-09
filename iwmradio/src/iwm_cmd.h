@@ -559,6 +559,10 @@ class CommandChannel {
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
   }
 
+  // A hardware reset (INIT -> REGULAR ucode reload) clears the firmware's
+  // command queue state. Restart our TFD index from slot 0 to stay in sync.
+  void reset() { _cur = 0; }
+
   // itlwm iwm_update_sched: write the byte-count table entry for this TFD so
   // the SCD knows the slot holds a command. For host commands itlwm passes
   // len=0 (the real byte count lives in the TFD's hi_n_len), so

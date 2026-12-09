@@ -214,7 +214,15 @@ class IwmRadioSession {
       L("REGULAR post_alive failed: " + error); return false;
     }
     for (const auto &line : plog2.lines) L(line);
+    _cmd->reset();          // REGULAR ucode reload cleared the firmware queue
     _cmd->program_base();
+    // The runtime uCode needs a moment after RELEASE before it services host
+    // commands (itlwm sleeps after run_init_mvm_ucode). Without this the first
+    // command's reply is missed. Clear INIT-phase replies from the RX buffers
+    // so find_response() only sees replies from the REGULAR image.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    if (_rx.buffers && _rx.buffers->va)
+      std::memset(_rx.buffers->va, 0, _rx.buffers->bytes);
 
     // Runtime init sequence: TX_ANT, PHY_CONFIG, BT_CONFIG.
     if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "TX_ANT", error)) return false;
