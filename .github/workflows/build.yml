@@ -37,6 +37,11 @@ jobs:
       - name: Build Intel 7000-series (iwm) scaffold and self-test
         shell: pwsh
         run: .\scripts\build-radio-iwm.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iwm-scaffold
+          path: build/iwmradio/*.exe
+          if-no-files-found: error
   rtw89:
     if: github.event_name == 'pull_request'
     runs-on: windows-2025
