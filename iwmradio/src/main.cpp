@@ -282,9 +282,18 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
 
     const uint8_t ant_payload[4] = {0x03, 0, 0, 0}; // valid TX antenna bitmask
     std::string cerr;
-    const uint32_t status =
-        channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
-                     *rx_ring.buffers, rx_ring.rb_count, cerr);
+    uint32_t status = 0xFFFFFFFFu;
+    // The uCode needs a short window after ALIVE before it services the
+    // command queue; the very first command can be dropped on some boots.
+    // Retry a few times with a pause (each send uses a fresh slot/index).
+    for (unsigned attempt = 0; attempt < 6 && status == 0xFFFFFFFFu; ++attempt) {
+      if (attempt) {
+        log_line("cmd-test: TX_ANT retry " + std::to_string(attempt));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      }
+      status = channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
+                            *rx_ring.buffers, rx_ring.rb_count, cerr);
+    }
     if (status == 0xFFFFFFFFu) {
       log_line("cmd-test: FAILED: " + cerr);
       char ci[16]; std::snprintf(ci, sizeof(ci), "%08X", access.read32(iwm::regs::CSR_INT));
