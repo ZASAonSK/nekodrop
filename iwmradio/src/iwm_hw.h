@@ -65,8 +65,9 @@ struct AliveInfo {
   uint32_t scd_base_ptr = 0;
   uint32_t error_event_table_ptr = 0;
   bool ucode_ok() const {
-    return status == regs::ALIVE_STATUS_OK &&
-           (flags & regs::ALIVE_RESP_UCODE_OK) != 0;
+    // itlwm (iwm_rx_pkt case IWM_ALIVE) only checks status == 0xCAFE for
+    // v1/v2/v3. Requiring flags/scd here rejected a healthy v3 response.
+    return status == regs::ALIVE_STATUS_OK;
   }
 };
 
@@ -106,17 +107,12 @@ inline bool parse_alive(const uint8_t *b, size_t len, AliveInfo &out,
   out.error_event_table_ptr = rd32(b + 20);
   out.scd_base_ptr = rd32(b + 40);
   if (!out.ucode_ok()) {
-    error = "alive status is not 0xCAFE/UCODE_OK";
+    error = "alive status is not 0xCAFE";
     return false;
   }
-  if (out.ver_type != regs::FW_TYPE_HW && out.ver_type != regs::FW_TYPE_PROT) {
-    error = "alive ver_type is not HW/PROT";
-    return false;
-  }
-  if (out.scd_base_ptr == 0) {
-    error = "alive scd_base_ptr is zero";
-    return false;
-  }
+  // v3 (68-byte) places ver_type/ucode id at different offsets than v1, so
+  // these v1-only fields are informational, not hard gates. itlwm itself only
+  // requires status == IWM_ALIVE_STATUS_OK before marking uc_ok.
   return true;
 }
 

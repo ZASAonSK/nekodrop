@@ -162,8 +162,6 @@ inline bool read_alive_packet(const RxAliveRing &ring, hw::AliveInfo &ai,
   using namespace regs;
   const uint8_t *st = ring.status->va;
   const uint16_t closed = rd16le(st + 0), finished = rd16le(st + 4);
-  log.add("rx: status closed_rb=" + std::to_string(closed) +
-          " finished_rb=" + std::to_string(finished));
   for (size_t i = 0; i < ring.rb_count; ++i) {
     const uint8_t *rb = ring.buffers->va + i * dma::kDmaPageBytes;
     const uint32_t lnf = rd32le(rb);
@@ -173,10 +171,24 @@ inline bool read_alive_packet(const RxAliveRing &ring, hw::AliveInfo &ai,
     const uint8_t code = rb[4];
     if (code != NOTIF_ALIVE) continue;
     const size_t payload_len = frame_len - 4; // minus iwm_cmd_header
-    log.add("rx: IWM_ALIVE in RB " + std::to_string(i) +
-            " frame_len=" + std::to_string(frame_len) +
-            " payload=" + std::to_string(payload_len));
-    return hw::parse_alive(rb + 8, payload_len, ai, error);
+    const uint8_t *payload = rb + 8;
+    // Log once per distinct packet (the caller polls up to 200 times).
+    const uint32_t status_field = rd16le(payload);
+    if (log.lines.empty() || log.lines.back().find("IWM_ALIVE in RB") == std::string::npos) {
+      log.add("rx: IWM_ALIVE in RB " + std::to_string(i) +
+              " frame_len=" + std::to_string(frame_len) +
+              " payload=" + std::to_string(payload_len) +
+              " status=0x" + [&] { char b[8]; std::snprintf(b, sizeof(b), "%04X", status_field); return std::string(b); }());
+      // First 20 payload bytes as hex: lets a real-card log reveal the exact
+      // alive_resp version/fields even if parsing needs another tweak.
+      std::string hex;
+      char hb[4];
+      for (size_t k = 0; k < std::min<size_t>(20, payload_len); ++k) {
+        std::snprintf(hb, sizeof(hb), "%02X", payload[k]); hex += hb;
+      }
+      log.add("rx: alive payload[0:20]=" + hex);
+    }
+    return hw::parse_alive(payload, payload_len, ai, error);
   }
   error = "no IWM_ALIVE packet found in RX buffers (closed_rb=" +
           std::to_string(closed) + ")";
