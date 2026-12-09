@@ -238,13 +238,14 @@ class CommandChannel {
   }
 
   // itlwm iwm_update_sched: write the byte-count table entry for this TFD so
-  // the SCD knows the slot holds a command. Without this the uCode sees a
-  // zero byte count and never processes the doorbell (the exact failure the
-  // real 3165 showed). bc_ent = howmany(len + CRC(4) + delim(4), 4) | sta<<12.
-  void update_sched(unsigned cur, size_t hdr_plus_payload) {
+  // the SCD knows the slot holds a command. For host commands itlwm passes
+  // len=0 (the real byte count lives in the TFD's hi_n_len), so
+  // bc_ent = howmany(0 + CRC(4) + delim(4), 4) = 2, sta_id = 0. Passing the
+  // command length here (e.g. 16 instead of 2) makes the SCD read past the
+  // buffer and the uCode silently ignores the doorbell.
+  void update_sched(unsigned cur) {
     if (!_sched.va || _sched.size < (kCmdQueue + 1) * kBcTableStride) return;
-    const size_t len = (hdr_plus_payload + 4 + 4 + 3) & ~size_t(3);
-    const uint16_t bc_ent = static_cast<uint16_t>(len & 0x0FFF); // sta_id = 0
+    const uint16_t bc_ent = 2; // howmany(4 + 4, 4) | (sta_id 0 << 12)
     uint8_t *tbl = _sched.va + kCmdQueue * kBcTableStride;
     for (unsigned dup = 0; dup < 2; ++dup) {
       const size_t slot = dup ? kTfdQueueSizeMax + (cur % kTfdQueueBcDup)
@@ -272,7 +273,7 @@ class CommandChannel {
                          slot_pa, pc, error)) {
       return 0xFFFFFFFFu;
     }
-    update_sched(idx, pc.total_bytes);
+    update_sched(idx);
 
     const unsigned next = (_cur + 1) % kCmdQueueEntries;
     if (!nic_lock(_hw)) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
