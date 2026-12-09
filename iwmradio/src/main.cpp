@@ -282,18 +282,13 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
 
     const uint8_t ant_payload[4] = {0x03, 0, 0, 0}; // valid TX antenna bitmask
     std::string cerr;
-    uint32_t status = 0xFFFFFFFFu;
-    // The uCode needs a short window after ALIVE before it services the
-    // command queue; the very first command can be dropped on some boots.
-    // Retry a few times with a pause (each send uses a fresh slot/index).
-    for (unsigned attempt = 0; attempt < 6 && status == 0xFFFFFFFFu; ++attempt) {
-      if (attempt) {
-        log_line("cmd-test: TX_ANT retry " + std::to_string(attempt));
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      }
-      status = channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
-                            *rx_ring.buffers, rx_ring.rb_count, cerr);
-    }
+    // Give the uCode a moment after ALIVE before the first command. send()
+    // re-acks stale IRQs and waits for the reply itself; do not retry with a
+    // new index here (that orphans the first reply and corrupts slot matching).
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const uint32_t status =
+        channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
+                     *rx_ring.buffers, rx_ring.rb_count, cerr);
     if (status == 0xFFFFFFFFu) {
       log_line("cmd-test: FAILED: " + cerr);
       char ci[16]; std::snprintf(ci, sizeof(ci), "%08X", access.read32(iwm::regs::CSR_INT));
@@ -340,12 +335,9 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     // BINDING (0x2b): bind PHY(0) + MAC(0). this one DOES expect status.
     uint8_t binding[iwm::cmd::kBindingCmdBytes] = {};
     iwm::cmd::build_binding_cmd(binding);
-    uint32_t bind_status = 0xFFFFFFFFu;
-    for (unsigned attempt = 0; attempt < 5 && bind_status == 0xFFFFFFFFu; ++attempt) {
-      if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      bind_status = channel.send(0x2b, 0, binding, sizeof(binding), true,
-                                 *rx_ring.buffers, rx_ring.rb_count, cerr);
-    }
+    const uint32_t bind_status =
+        channel.send(0x2b, 0, binding, sizeof(binding), true,
+                     *rx_ring.buffers, rx_ring.rb_count, cerr);
     if (bind_status == 0xFFFFFFFFu) {
       log_line("cmd-test: BINDING FAILED: " + cerr);
       return 1;
