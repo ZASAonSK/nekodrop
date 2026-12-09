@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -45,8 +46,20 @@ struct DmaSegment {
   size_t align_pages = 1;  // physical-contiguity requirement, in pages
   uint64_t pa = 0;         // first physical address (filled by the AWE pool)
   uint8_t *va = nullptr;   // user-mode view address (filled by the AWE pool)
+  // Physical address of each 4 KiB page in this segment, in VA order. The AWE
+  // view is virtually contiguous but backed by scattered physical frames, so
+  // pa + i*4096 is only correct when the frames happen to be adjacent. RX RBD
+  // tables must use the REAL per-page address or the uCode DMAs replies into
+  // the wrong page (the cause of the intermittent "no command reply" bug).
+  std::vector<uint64_t> phys_pages;
 
   bool mapped() const { return pa != 0 && va != nullptr; }
+  // Real physical address of page i (0-based). Falls back to the contiguous
+  // assumption only when phys_pages was not populated (offline self-tests).
+  uint64_t page_pa(size_t i) const {
+    if (i < phys_pages.size()) return phys_pages[i];
+    return pa + static_cast<uint64_t>(i) * kDmaPageBytes;
+  }
 };
 
 struct RingLayout {

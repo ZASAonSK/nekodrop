@@ -182,6 +182,13 @@ bool AweDmaPool::map(RingLayout &layout, std::string &error) {
     const size_t at = starts[idx];
     seg.va = _view + at * kDmaPageBytes;
     seg.pa = static_cast<uint64_t>(_pages[at]) << 12;
+    // Record the real physical frame behind every virtual page: AWE view pages
+    // are contiguous in VA but backed by scattered PFNs. Consumers that build
+    // hardware DMA tables (RX RBD) must use these, not pa + i*4096.
+    seg.phys_pages.clear();
+    seg.phys_pages.reserve(seg.pages);
+    for (size_t p = 0; p < seg.pages; ++p)
+      seg.phys_pages.push_back(static_cast<uint64_t>(_pages[at + p]) << 12);
     std::memset(seg.va, 0, seg.bytes);
   }
   _mapped = true;

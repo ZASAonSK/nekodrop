@@ -309,8 +309,10 @@ inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
 class CommandChannel {
  public:
   CommandChannel(HwAccess &hw, const dma::DmaBuf &cmd_ring,
-                 const dma::DmaBuf &cmd_slots, const dma::DmaBuf &sched)
-      : _hw(hw), _ring(cmd_ring), _slots(cmd_slots), _sched(sched) {}
+                 const dma::DmaBuf &cmd_slots, const dma::DmaBuf &sched,
+                 const std::vector<uint64_t> *slot_phys_pages = nullptr)
+      : _hw(hw), _ring(cmd_ring), _slots(cmd_slots), _sched(sched),
+        _slot_phys(slot_phys_pages) {}
 
   // Program the command queue's TFD ring base. Called after apm_init, before
   // firmware upload (itlwm iwm_nic_tx_init runs inside iwm_nic_init there).
@@ -347,7 +349,11 @@ class CommandChannel {
     using namespace fwload;
     const uint8_t idx = static_cast<uint8_t>(_cur & 0xFF);
     uint8_t *slot_va = _slots.va + size_t(idx) * dma::kDmaPageBytes;
-    const uint64_t slot_pa = _slots.pa + size_t(idx) * dma::kDmaPageBytes;
+    // AWE view pages are VA-contiguous but physically scattered; use the real
+    // physical frame for this slot so the uCode reads the command we wrote.
+    const uint64_t slot_pa = (_slot_phys && idx < _slot_phys->size())
+                                 ? (*_slot_phys)[idx]
+                                 : _slots.pa + size_t(idx) * dma::kDmaPageBytes;
 
     PreparedCmd pc;
     if (!prepare_command(slot_va, dma::kDmaPageBytes, _ring.va, _ring.size,
@@ -409,6 +415,7 @@ class CommandChannel {
   dma::DmaBuf _ring;
   dma::DmaBuf _slots;
   dma::DmaBuf _sched;
+  const std::vector<uint64_t> *_slot_phys = nullptr; // real per-page PA for slots
   unsigned _cur = 0;
 };
 

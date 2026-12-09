@@ -152,7 +152,11 @@ inline void arm_rx_ring(HwAccess &hw, const RxAliveRing &ring, BringUpLog &log) 
   using namespace regs;
   uint32_t *rbd = reinterpret_cast<uint32_t *>(ring.rbd->va);
   for (size_t i = 0; i < ring.rb_count; ++i) {
-    const uint64_t pa = ring.buffers->pa + i * dma::kDmaPageBytes;
+    // Use the REAL physical frame for RB i. AWE view pages are VA-contiguous
+    // but physically scattered; pa + i*4096 was only correct when the frames
+    // happened to be adjacent, which made command replies land in the wrong
+    // physical page (intermittent "no reply" on the real 3165).
+    const uint64_t pa = ring.buffers->page_pa(i);
     rbd[i] = static_cast<uint32_t>(pa >> 8);
   }
   // Clear the RX status block so stale data cannot be mistaken for a packet.

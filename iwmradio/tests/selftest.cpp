@@ -528,6 +528,21 @@ int main() {
           "cmd: BINDING action=ADD, invalid macs, phy=0");
   }
 
+  // --- Per-page physical addresses (scattered AWE frames) ---
+  {
+    iwm::dma::DmaSegment seg;
+    seg.pa = 0x100000;
+    seg.pages = 3;
+    // No phys_pages yet: contiguous fallback.
+    check(seg.page_pa(0) == 0x100000 && seg.page_pa(2) == 0x102000,
+          "dma: page_pa falls back to contiguous when phys_pages absent");
+    // Populated with scattered frames: must return the REAL page addresses.
+    seg.phys_pages = {0x500000, 0x900000, 0x300000};
+    check(seg.page_pa(0) == 0x500000 && seg.page_pa(1) == 0x900000 &&
+              seg.page_pa(2) == 0x300000,
+          "dma: page_pa returns scattered physical frames for RBD tables");
+  }
+
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;
 }

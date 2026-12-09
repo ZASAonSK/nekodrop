@@ -187,8 +187,10 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
   // byte-count table (iwm_update_sched). Needs room for command queue 9's
   // bc table at offset 9*640; 8 pages is ample and keeps 1 KiB alignment.
   const size_t sched_pages = iwm::dma::detail::pages_for(iwm::cmd::kBcTableBytes);
+  // SCD_DRAM_BASE_ADDR is a hardware base register: the byte-count table is
+  // indexed as base+offset by the SCD, so all pages must be physically adjacent.
   layout.segments.push_back({"sched", sched_pages * iwm::dma::kDmaPageBytes,
-                             sched_pages, 1});
+                             sched_pages, sched_pages});
   // Host-command channel (--cmd-test): command queue 9 TFD ring
   // (256 x 128 B = 32 KiB, needs a contiguous run) plus one 4 KiB page per
   // command slot (independent pages, no contiguity needed). A 4 KiB page is
@@ -276,7 +278,8 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
                                      cmd_slots_seg->bytes};
     const iwm::dma::DmaBuf sched_buf2{sched_seg2->va, sched_seg2->pa,
                                       sched_seg2->bytes};
-    iwm::cmd::CommandChannel channel(access, cmd_ring, cmd_slots, sched_buf2);
+    iwm::cmd::CommandChannel channel(access, cmd_ring, cmd_slots, sched_buf2,
+                                     &cmd_slots_seg->phys_pages);
     channel.program_base();
     log_line("cmd-test: command queue 9 programmed, sending TX_ANT_CONFIGURATION");
 
