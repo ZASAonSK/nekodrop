@@ -15,26 +15,31 @@ $build = "$repo\build\iwmradio"
 & $tools.CMake -S "$repo\iwmradio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
   "-DCMAKE_CXX_COMPILER=$compiler" -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-$buildLog = Join-Path $build 'iwm-build.log'
-& $tools.CMake --build $build 2> $buildLog
+# TEMP DIAGNOSTIC: emit the full build/test output as annotations so the
+# failure is readable from the Checks API. Revert after diagnosis.
+function Emit-Lines([string] $path) {
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $lines = @(Get-Content -LiteralPath $path)
+  if ($lines.Count -gt 60) { $lines = $lines[($lines.Count - 60)..($lines.Count - 1)] }
+  foreach ($line in $lines) {
+    $s = ([string]$line).TrimEnd()
+    if ($s.Length -eq 0) { continue }
+    Write-Host "::error::$s"
+  }
+}
+$outLog = Join-Path $build 'iwm-build.out.log'
+$errLog = Join-Path $build 'iwm-build.err.log'
+& $tools.CMake --build $build > $outLog 2> $errLog
 $buildExit = $LASTEXITCODE
-if (Test-Path $buildLog) {
-  Get-Content -LiteralPath $buildLog | ForEach-Object {
-    $line = [string]$_
-    if ($line -match '(?i)error C\d+|fatal error|error:|FAILED:|undefined reference') {
-      Write-Host "::error::$line"
-    }
-  }
-}
+Write-Host "::error::BUILD_EXIT=$buildExit"
+Emit-Lines $outLog
+Emit-Lines $errLog
 if ($buildExit -ne 0) { throw "build failed ($buildExit)" }
-& "$build\iwm_selftest.exe" 2> $buildLog
+& "$build\iwm_selftest.exe" > $outLog 2> $errLog
 $testExit = $LASTEXITCODE
-if (Test-Path $buildLog) {
-  Get-Content -LiteralPath $buildLog | ForEach-Object {
-    $line = [string]$_
-    if ($line -match '(?i)^FAIL:|error:') { Write-Host "::error::$line" }
-  }
-}
+Write-Host "::error::SELFTEST_EXIT=$testExit"
+Emit-Lines $outLog
+Emit-Lines $errLog
 if ($testExit -ne 0) { throw 'iwm scaffold self-test failed' }
 
 # Stage 3: place the firmware containers next to the daemon. fetch-deps.ps1
