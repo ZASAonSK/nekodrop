@@ -57,7 +57,7 @@ function Get-IwmFirmware {
   foreach ($f in @(
       @('iwm-7265-17', '91F699308F102A9ED90217D813BFDB355464ECE958A4F8AC96BBA5E9D77FE870'),
       @('iwm-3168-29', '3AFAE7BF4BB5FBB83A895EC7AD097B9FD20B7D8794F405C2823CBEA5284E65C3'),
-      @('iwlwifi-firmware-license', '6BDD16D922B4E3E8F0F30265440F9CA972755AA9'))) {
+      @('iwlwifi-firmware-license', '16D5040C7CF851FC693B7542E20870935B99802533EA1BFD231C377A2305E5C5'))) {
     $src = if ($f[0] -eq 'iwlwifi-firmware-license') { $f[0] } else { "itlwm/firmware/$($f[0])" }
     Get-File "https://raw.githubusercontent.com/retropineaple/ForbiddenItlwm/96ff71e0211789239f6fbf6b64ac8e7fd22b41aa/$src" `
              (Join-Path $iwmFw $f[0]) $f[1]
