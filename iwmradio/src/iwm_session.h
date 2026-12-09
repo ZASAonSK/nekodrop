@@ -96,10 +96,10 @@ class IwmRadioSession {
     if (!_pool.init(kScanPages, 1, error)) {
       L("session: AWE pool failed: " + error); return false;
     }
-    // Need several physically-contiguous runs: fw-scratch(8), sched(5) and
-    // cmd-ring(8) each claim their own aligned run. Grow until we have enough
-    // 8-page runs, not just one, or map() fails on a fragmented allocation.
-    for (int round = 0; round < 12 && _pool.runs_of(8) < 3; ++round) {
+    // Need two physically-contiguous runs: sched(5 pages) and cmd-ring(8)
+    // are indexed by hardware base+offset. fw-scratch is now only 1 page
+    // (each firmware chunk is <=4095 B and always reuses the base address).
+    for (int round = 0; round < 12 && _pool.runs_of(8) < 2; ++round) {
       const uint64_t locked = uint64_t(_pool.pages_locked()) * kDmaPageBytes;
       const uint64_t avail = AweDmaPool::available_bytes();
       const uint64_t reserve = std::max<uint64_t>(1024ULL << 20, (locked + avail) / 4);
@@ -109,11 +109,10 @@ class IwmRadioSession {
       if (step < kMinGrowPages) break;
       if (!_pool.grow(step, error)) { L("session: DMA grow: " + error); break; }
     }
-    const size_t scratch_pages = std::max<size_t>(1, std::min<size_t>(8, _pool.longest_run()));
     L("session: DMA " + std::to_string(_pool.pages_locked()) + " pages, longest run " +
-      std::to_string(_pool.longest_run()) + ", scratch " + std::to_string(scratch_pages));
+      std::to_string(_pool.longest_run()) + ", 8-page runs " + std::to_string(_pool.runs_of(8)));
 
-    build_layout(scratch_pages);
+    build_layout();
     if (!_pool.map(_layout, error)) { L("session: AWE map failed: " + error); return false; }
 
     _scratch = seg_buf("fw-scratch");
@@ -303,11 +302,13 @@ class IwmRadioSession {
 
   void L(const std::string &s) const { if (_log) _log("session: " + s); }
 
-  void build_layout(size_t scratch_pages) {
+  void build_layout() {
     _layout.segments.clear();
     const size_t kRxRb = kRxRingEntries;
-    _layout.segments.push_back({"fw-scratch", scratch_pages * kDmaPageBytes,
-                                scratch_pages, scratch_pages});
+    // Firmware chunks are <=4095 B and always DMA'd from the scratch base, so
+    // a single page suffices; no contiguity requirement. Only sched (SCD
+    // base+offset) and cmd-ring (TFD indexed by base+idx) need contiguous runs.
+    _layout.segments.push_back({"fw-scratch", kDmaPageBytes, 1, 1});
     _layout.segments.push_back({"rx-rbd", kRxRb * kRxRbdBytes,
                                 dma::detail::pages_for(kRxRb * kRxRbdBytes), 1});
     _layout.segments.push_back({"rx-status", kDmaPageBytes, 1, 1});
