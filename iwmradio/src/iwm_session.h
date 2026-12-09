@@ -183,11 +183,19 @@ class IwmRadioSession {
   // number delivered. `cb` receives a pointer valid only until the next poll.
   template <class Fn>
   int poll(Fn cb) {
-    if (!_open) return 0;
+    if (!_open || !_rx.status) return 0;
     int delivered = 0;
-    // Walk all RBs; each packet is [len_n_flags:4][rx hdr:4][MPDU desc:48][802.11].
-    for (size_t b = 0; b < _rx.rb_count; ++b) {
+
+    // itlwm iwm_notif_intr / non-MQ path: advance from our read cursor to the
+    // uCode's closed_rb_num, process each RB, then publish the new WPTR. If we
+    // never write WPTR the uCode runs out of buffers and stops posting frames.
+    const uint16_t closed = rd16le(_rx.status->va) & 0x0FFF;
+    const size_t hw = closed & (_rx.rb_count - 1);
+    size_t guard = 0;
+    while (_rb_cur != hw && guard++ < _rx.rb_count) {
+      const size_t b = _rb_cur;
       const uint8_t *rb = _rx.buffers->va + b * kDmaPageBytes;
+      // Each packet: [len_n_flags:4][rx hdr:4][MPDU desc:48][802.11 frame].
       size_t off = 0;
       while (off + 8 <= kDmaPageBytes) {
         const uint32_t lnf = rd32le(rb + off);
@@ -195,15 +203,10 @@ class IwmRadioSession {
         if (lnf == 0 || lnf == 0xFFFFFFFFu || flen < 8 ||
             off + 4 + flen > kDmaPageBytes) break;
         const uint8_t code = rb[off + 4];
-        const uint8_t qid = rb[off + 7];
-        const uint64_t stamp = (uint64_t(lnf) << 12) | (b << 32) | off;
-        const bool seen = _seen.count(stamp) != 0;
-        _seen.insert(stamp);
-        if (!seen && code == REPLY_RX_MPDU_CMD && flen > 8 + kMpduDescBytes) {
+        if (code == REPLY_RX_MPDU_CMD && flen > 8 + kMpduDescBytes) {
           const uint8_t *desc = rb + off + 8;
           const uint16_t mpdu_len = rd16le(desc);
           const uint16_t dstatus = rd16le(desc + 18); // status field in desc
-          // itlwm drops frames failing CRC/overrun.
           constexpr uint16_t kCrcOk = 0x01, kOverrunOk = 0x02;
           if (mpdu_len && (dstatus & (kCrcOk | kOverrunOk)) == (kCrcOk | kOverrunOk) &&
               off + 8 + kMpduDescBytes + mpdu_len <= kDmaPageBytes) {
@@ -221,6 +224,14 @@ class IwmRadioSession {
         }
         off += 4 + ((flen + 3) & ~size_t(3));
       }
+      // Recycle this RB (mirror iwm_rx_addbuf: clear it so the uCode may reuse).
+      std::memset(const_cast<uint8_t *>(rb), 0, kDmaPageBytes);
+      _rb_cur = (_rb_cur + 1) & (_rx.rb_count - 1);
+    }
+    if (guard > 0) {
+      // Publish processed RBs. itlwm aligns WPTR down to a multiple of 8.
+      const uint16_t wptr = ((hw == 0) ? (_rx.rb_count - 1) : (hw - 1)) & ~size_t(7);
+      _access.write32(regs::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, wptr);
     }
     return delivered;
   }
@@ -305,14 +316,11 @@ class IwmRadioSession {
     return s ? DmaBuf{s->va, s->pa, s->bytes} : DmaBuf{};
   }
   void capture_rx_baseline() {
-    if (!_rx.buffers) return;
-    for (size_t b = 0; b < _rx.rb_count; ++b) {
-      const uint8_t *rb = _rx.buffers->va + b * kDmaPageBytes;
-      const uint32_t lnf = rd32le(rb);
-      const uint32_t flen = lnf & 0x3FFF;
-      if (lnf && lnf != 0xFFFFFFFFu && flen >= 8)
-        _seen.insert((uint64_t(lnf) << 12) | (b << 32) | 0);
-    }
+    // Start the read cursor at the uCode's current closed_rb_num so we only
+    // process frames posted after monitor setup (ALIVE + its notifications
+    // already occupy the earlier RBs).
+    if (_rx.status)
+      _rb_cur = (rd16le(_rx.status->va) & 0x0FFF) & (_rx.rb_count - 1);
   }
 
   static uint32_t rd32le(const uint8_t *p) {
@@ -332,6 +340,7 @@ class IwmRadioSession {
   fwload::RxAliveRing _rx;
   std::unique_ptr<cmd::CommandChannel> _cmd;
   std::unordered_set<uint64_t> _seen;
+  size_t _rb_cur = 0; // next RX buffer to process (uCode write cursor chase)
   uint8_t _channel = 0;
   bool _open = false;
 };
