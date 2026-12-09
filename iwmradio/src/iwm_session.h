@@ -364,7 +364,7 @@ class IwmRadioSession {
     _mac_type = 2;
     if (_dqa) {
       const char *pd = std::getenv("ProgramData");
-      const std::string path = std::string(pd ? pd : "C:\ProgramData") + "\nekodrop\iwm-variant.txt";
+      const std::string path = std::string(pd ? pd : "C:/ProgramData") + "/nekodrop/iwm-variant.txt";
       unsigned n = 0;
       { std::ifstream in(path); in >> n; }
       { std::ofstream out(path, std::ios::trunc); out << (n + 1); }
