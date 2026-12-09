@@ -311,16 +311,18 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     // command payloads, not just the trivial TX_ANT one.
     uint8_t phy[iwm::cmd::kPhyContextBytes] = {};
     iwm::cmd::build_phy_context_cmd(phy, 6); // AWDL channel 6 (2.4 GHz)
+    // itlwm sends PHY_CONTEXT with flags=0 (no IWM_CMD_WANT_RESP): the
+    // firmware does not send a generic reply, so do NOT wait for one.
     const uint32_t phy_status =
-        channel.send(0x08, 0, phy, sizeof(phy), true,
+        channel.send(0x08, 0, phy, sizeof(phy), false,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
     if (phy_status == 0xFFFFFFFFu) {
       log_line("cmd-test: PHY_CONTEXT FAILED: " + cerr);
       return 1;
     }
-    log_line("cmd-test: PHY_CONTEXT reply status=0x" +
-             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", phy_status); return std::string(b); }());
-    log_line("cmd-test: OK (host command round-trip + PHY_CONTEXT verified)");
+    log_line("cmd-test: PHY_CONTEXT sent (fire-and-forget, no reply expected)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    log_line("cmd-test: OK (TX_ANT round-trip + PHY_CONTEXT sent)");
   }
   return 0;
 }
