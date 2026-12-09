@@ -25,6 +25,8 @@ public enum ChipKind
 {
     /// <summary>Intel 22000 / AX210 / Bz families: nekodrop-radio.exe (iwxradio, from ForbiddenItlwm).</summary>
     Iwx,
+    /// <summary>Intel 7000/iwm families (AC 3165/3168): nekodrop-radio-iwm.exe scaffold. Not hardware-ready.</summary>
+    Iwm,
     /// <summary>Realtek RTL8852CE / RTL8852BE: winawdl's devourer radio, nekodrop-radio-rtl.exe. Monitor and inject only.</summary>
     Rtl8852,
     /// <summary>Realtek RTL8922AE: nekodrop-radio-rtw89.exe (rtw89radio/). Monitor and inject only.</summary>
@@ -142,6 +144,8 @@ public interface IChipModule
     RadioStart Adapt(RadioStart s) => s;
     /// <summary>Chip-only flags; the vendor backend places them in its grammar.</summary>
     IEnumerable<string> ChipArgs(RadioStart s) => [];
+    /// <summary>The radio takes --bt-coex (iwx does; the iwm scaffold does not).</summary>
+    bool TakesBtCoex => true;
     /// <summary>The radio takes --he80 for this start (MediaTek grammar).</summary>
     bool TakesHe80(RadioStart s) => false;
     /// <summary>awdld advertises HE80 exactly when the radio got --he80 (otherwise it follows the setting).</summary>
@@ -171,7 +175,7 @@ public static class RadioBackends
 
     public static RadioVendor VendorOf(ChipKind chip) => chip switch
     {
-        ChipKind.Iwx => RadioVendor.Intel,
+        ChipKind.Iwx or ChipKind.Iwm => RadioVendor.Intel,
         ChipKind.Rtl8852 or ChipKind.Rtw89 => RadioVendor.Realtek,
         ChipKind.Mt7902 or ChipKind.Mt7925 or ChipKind.Mt792x or ChipKind.Mt7927 => RadioVendor.MediaTek,
         _ => throw new NotSupportedException($"no vendor for chip {chip}"),

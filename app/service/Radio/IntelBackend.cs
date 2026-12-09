@@ -9,7 +9,7 @@ public sealed class IntelBackend : IVendorBackend
 {
     public RadioVendor Vendor => RadioVendor.Intel;
     public string VendorId => "8086";
-    public IReadOnlyList<IChipModule> Chips { get; } = [new IwxChip()];
+    public IReadOnlyList<IChipModule> Chips { get; } = [new IwxChip(), new IwmChip()];
 
     public IReadOnlyList<string> BuildArgs(IChipModule chip, RadioStart s)
     {
@@ -25,7 +25,7 @@ public sealed class IntelBackend : IVendorBackend
         // arbitration are the user-mode radio's; nekodrop-wlan.sys keeps its own.
         if (s.FastUnlock && !s.Kernel && supported.HasFlag(RadioOptions.FastUnlock)) args.Add("--fast-unlock");
         if (s.CoexPlan && !s.Kernel && supported.HasFlag(RadioOptions.CoexPlan)) args.Add("--coex-plan");
-        if (s.BtCoexBalanced && !s.Kernel) args.AddRange(["--bt-coex", "1"]);
+        if (s.BtCoexBalanced && !s.Kernel && chip.TakesBtCoex) args.AddRange(["--bt-coex", "1"]);
         if (s.HighThroughput && !s.Kernel && supported.HasFlag(RadioOptions.HighThroughput)) args.Add("--he80");
         if (!s.Kernel) args.AddRange(chip.ChipArgs(s));
         return args;
@@ -62,4 +62,19 @@ public sealed class IwxChip : IChipModule
     /// <summary>--family when the model was chosen by hand (iwxradio/src/cards.h family_device).</summary>
     public IEnumerable<string> ChipArgs(RadioStart s) =>
         s.Profile.RadioFamily is { Length: > 0 } family ? ["--family", family] : [];
+}
+
+/// <summary>
+/// Intel 7000-series (AC 3165 / 3168): a scaffold module for Stage 2 only.
+/// The daemon refuses to touch hardware until the iwm firmware and DMA path
+/// are ported; no experimental radio option is advertised for it.
+/// </summary>
+public sealed class IwmChip : IChipModule
+{
+    public ChipKind Kind => ChipKind.Iwm;
+    public RadioVendor Vendor => RadioVendor.Intel;
+    public string ExeName => "nekodrop-radio-iwm.exe";
+    public ChipTraits Traits { get; } = new() { Stop = RadioStop.QuitCheckExit };
+    public bool TakesBtCoex => false;
+    public RadioOptions Supported(AdapterProfile profile) => RadioOptions.None;
 }

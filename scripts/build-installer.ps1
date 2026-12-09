@@ -1,7 +1,7 @@
 # Builds every part of nekodrop, stages it in build\stage, and makes
 # build\nekodrop-<version>-setup.exe with Inno Setup 6 (or a zip without it).
-#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-rtl.exe (RTL8852CE),
-#             nekodrop-radio-rtw89.exe (RTL8922AE) + Realtek firmware,
+#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-iwm.exe (iwm scaffold, inactive),
+#             nekodrop-radio-rtl.exe (RTL8852CE), nekodrop-radio-rtw89.exe (RTL8922AE) + Realtek firmware,
 #             nekodrop-radio-mt.exe (MT7902) + nekodrop-radio-mtk.exe (MT7922/MT7921) + MediaTek firmware
 #   awdl\     awdld.exe (winawdl's AWDL daemon, OWL) + wintun.dll
 #   airdrop\  winawdl's AirDrop engine (Python, MIT)
@@ -25,6 +25,12 @@ New-Item -ItemType Directory -Force $stage, $downloads | Out-Null
 New-Item -ItemType Directory -Force "$stage\radio\firmware" | Out-Null
 Copy-Item "$repo\build\iwxradio\winawdl_radio.exe" "$stage\radio\nekodrop-radio.exe"
 Copy-Item "$repo\build\iwxradio\firmware\*" "$stage\radio\firmware\"
+
+# Intel 7000-series scaffold (Stage 2). Built so CI checks the new daemon,
+# but the 3165 profile is inactive, so setup never takes the card yet.
+'radio (Intel iwm scaffold)'
+& "$PSScriptRoot\build-radio-iwm.ps1" | Out-Null
+Copy-Item "$repo\build\iwmradio\nekodrop-radio-iwm.exe" "$stage\radio\"
 
 'radio (Realtek RTL8852BE/RTL8852CE)'
 & "$PSScriptRoot\build-radio-rtl.ps1"

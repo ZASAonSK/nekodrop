@@ -79,6 +79,9 @@ public static class CardCatalog
     // BE201 (FM radio, integrated CNVi): iwxradio creates the AWDL listener only after the
     // station associates, which is what lets the firmware run both (docs/BE200.md).
     static readonly AdapterCapabilities Be201Caps = new(true, false, false, false, 0x2000);
+    /* Intel AC 3165 (8086:3165), iwm scaffold: on-demand only, no station, no
+     * fast send, no A-MPDU and no kernel driver. Inactive until Stage 3. */
+    static readonly AdapterCapabilities IwmCaps = new(false, false, false, false, 0x2000);
 
     /* The card completes no frame that waits for an acknowledgement on 2.4 GHz
      * (mtradio's --test-kinds), and a station's every frame does: 5 GHz only. */
@@ -173,6 +176,10 @@ public static class CardCatalog
             ProxyInf, ProxyService, ProxyProvider, MtkRadioProviders, Active: true),
         new AdapterProfile("14C3", "0608", "MediaTek", "MT7921 (RZ608)", ChipKind.Mt792x, MtkRadioOnDemandCaps,
             ProxyInf, ProxyService, ProxyProvider, MtkRadioProviders, Active: true),
+        // Intel AC 3165 (iwm scaffold, Stage 2). Listed for diagnostics only:
+        // Active=false keeps the installer from taking a card the daemon cannot drive.
+        new AdapterProfile("8086", "3165", "Intel", "AC 3165 (iwm scaffold, inactive)", ChipKind.Iwm, IwmCaps,
+            ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: false),
     ];
 
     /// <summary>The cards the service takes.</summary>
@@ -342,6 +349,7 @@ public static class CardCatalog
         foreach (var (chip, want) in new (ChipKind, ChipTraits)[]
         {
             (ChipKind.Iwx, new() { Stop = RadioStop.QuitCheckExit, EarlyFirmwareFault = true }),
+            (ChipKind.Iwm, new() { Stop = RadioStop.QuitCheckExit }),
             (ChipKind.Rtl8852, new() { Stop = RadioStop.ExitsOnPipeClose }),
             (ChipKind.Rtw89, new() { Stop = RadioStop.QuitCheckExit }),
             (ChipKind.Mt7902, new() { SingleStream = true }),
@@ -363,10 +371,15 @@ public static class CardCatalog
 
         // The Intel IDs checked below, plus the Ma AX211 (7E40), BE200, RTL8852CE, RTL8852BE (B852/B85B),
         // RTL8922AE, MT7902, MT7925 and its RZ717 ID (#195), four MT7922/MT7921 IDs and three MT7927 IDs: 33 active profiles.
+        // 8086:3165 is listed but inactive (iwm scaffold), so it is not taken by the service.
         string[] intel = ["43F0", "A0F0", "02F0", "06F0", "34F0", "3DF0", "4DF0",
                           "2723", "2725", "7A70", "7AF0", "51F0", "51F1", "54F0", "7F70", "7740", "A840", "7E40"];
         Check(ActiveProfiles.Count == intel.Length + 15, $"{ActiveProfiles.Count} active profiles, expected {intel.Length + 15}");
-        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
+        Check(AllProfiles.Count == ActiveProfiles.Count + 1, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count + 1}");
+        var iwmScaffold = AllProfiles.FirstOrDefault(p => p.VendorId == "8086" && p.DeviceId == "3165");
+        Check(iwmScaffold is { Active: false, Chip: ChipKind.Iwm, VendorName: "Intel" } &&
+              !iwmScaffold.Capabilities.SupportsConcurrentWifi && iwmScaffold.Capabilities.MinBarBytes == 0x2000,
+              "8086:3165 must stay an inactive iwm scaffold");
         foreach (var dev in intel)
         {
             var subsystem = dev == "A840" ? "00E4" : "0090"; // A840 with 0090 is an AX211, checked below
