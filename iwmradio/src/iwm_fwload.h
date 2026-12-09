@@ -160,8 +160,13 @@ inline void arm_rx_ring(HwAccess &hw, const RxAliveRing &ring, BringUpLog &log) 
   std::memset(ring.buffers->va, 0, ring.rb_count * dma::kDmaPageBytes);
   const auto plan = dma::arm_rx(ring.status->pa, ring.rbd->pa);
   for (const auto &w : plan.writes) hw.write32(w.offset, w.value);
+  // itlwm iwm_nic_rx_init: tell uCode how many RBs are available. Without
+  // this the ALIVE packet lands (early boot) but command replies may not
+  // have a buffer to post into. Added alone (no CSR ack / retries) to test
+  // whether it removes the intermittent 'no reply' on the real 3165.
+  hw.write32(regs::RFH_Q0_FRBDCB_WIDX_TRG, 8);
   log.add("rx: armed " + std::to_string(ring.rb_count) +
-          " RBs (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
+          " RBs, WIDX_TRG=8 (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
               static_cast<unsigned long long>(ring.status->pa)); return std::string(b); }() + ")");
 }
 
