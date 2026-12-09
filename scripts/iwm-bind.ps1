@@ -8,7 +8,7 @@
   the 3165 profile stays inactive and nothing binds it automatically. Use this
   by hand, then run:
 
-      nekodrop-radio-iwm.exe --hw-probe
+      nekodrop-radio-iwm.exe 6 --hw-probe
 
   to dump real CSR values, then -Restore to hand the card back to Intel.
 
@@ -247,7 +247,7 @@ switch ($Action) {
     Start-Sleep -Seconds 3
     Show-Card (Get-IwmCard)
     if ($reboot) { Write-Log 'a reboot was requested by Windows.' }
-    Write-Log 'Next: nekodrop-radio-iwm.exe --hw-probe   (then -Restore).'
+    Write-Log 'Next: nekodrop-radio-iwm.exe 6 --hw-probe   (then -Restore).'
   }
 
   'Restore' {

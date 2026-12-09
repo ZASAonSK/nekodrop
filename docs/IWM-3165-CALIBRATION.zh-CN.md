@@ -1,0 +1,177 @@
+# Intel Wireless-AC 3165 真机校准步骤（iwm 骨架）
+
+[返回兼容性列表](COMPATIBILITY.zh-CN.md)
+
+> **目的**：在 3165 真机上抓取一次**只读**的 CSR 寄存器快照，用来核对 Phase 4 假定的 7000 系列寄存器偏移是否正确。抓完立即把网卡还给原厂驱动。整个过程**不启动 radio 管道、不发送任何帧**。
+
+## 推荐做法：双击 BAT（不用敲命令）
+
+所有命令都已经做成可双击运行的批处理，位于 `scripts\iwm-calibrate\`。**按顺序双击即可**，每个脚本会自动申请管理员权限（UAC 弹窗点「是」），并暂停显示结果：
+
+| 顺序 | 文件 | 作用 |
+|---|---|---|
+| 0 | `第0步-自检.bat` | 检查脚本是否正常（免管理员、不碰硬件） |
+| 1 | `第1步-查看状态.bat` | 查看网卡当前驱动，把窗口内容发回 |
+| 2 | `第2步-绑定网卡.bat` | 确认网线/USB 共享后，临时切换网卡 |
+| 3 | `第3步-抓取CSR日志.bat` | 抓取日志到桌面 `iwm-probe.log`，把窗口内容发回 |
+| 4 | `第4步-还原网卡.bat` | **务必执行**，把网卡还给 Intel 驱动，恢复 Wi-Fi |
+
+同一文件夹里的 `先看我-双击顺序.txt` 是纯文字版快速说明。
+下面各节是这些 BAT 背后的命令与预期输出，供排查时对照。
+
+> 注意：不要单独移动 BAT 文件，它们依赖上一级的 `scripts\iwm-bind.ps1` 和 `installer\report.ps1`。
+
+---
+
+## 0. 开始前先准备
+
+| 准备项 | 说明 |
+|---|---|
+| 备用网络 | 执行绑定后这台电脑的 Wi-Fi 会中断（网卡离开 NDIS 栈）。请提前插好网线，或用手机 USB 网络共享。 |
+| 管理员权限 | 绑定、还原、探测都需要管理员。用 BAT 时会自动弹 UAC，点「是」即可，不用手动右键。 |
+| 本分支的安装包 | 官方发布版的 `winawdl_regproxy.inf` **没有** `PCI\VEN_8086&DEV_3165`，绑定脚本会拒绝。必须先安装由 `feat/iwm-3165-skeleton` 分支构建的安装包（`nekodrop-*-setup.exe`），装完按提示重启。 |
+| 网卡在位 | 设备管理器里确认 Intel AC 3165 没有被禁用。 |
+
+先做一次脚本自检（**不需要管理员，也不碰硬件**）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\iwm-bind.ps1 -SelfTest
+```
+
+最后一行出现 `iwm-bind self-test: ok` 即可。
+
+---
+
+## 1. 确认网卡与当前驱动状态
+
+在仓库根目录，用管理员 PowerShell 执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\report.ps1
+powershell -ExecutionPolicy Bypass -File scripts\iwm-bind.ps1 -Action Status
+```
+
+`Status` 预期输出：
+
+```text
+card:      Intel(R) Wireless-AC 3165
+instance:  PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\...
+status:    OK (problem 0)
+service:   Netwtw10
+driver:    oemNN.inf
+bound to:  vendor driver (not ready for --hw-probe)
+no saved vendor driver (-Bind has not been run).
+```
+
+看到 `bound to: vendor driver` 说明还在 Intel 原厂驱动上，可以继续。
+如果已经显示 `bound to: register proxy`，说明之前绑定过，请直接跳到 **步骤 3**。
+
+---
+
+## 2. 临时绑定到寄存器代理
+
+> ⚠️ **这一步会让这台电脑的 Wi-Fi 掉线。** 请确认网线/USB 网络共享已经可用。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\iwm-bind.ps1 -Action Bind
+```
+
+脚本会自动做三件事：
+
+1. 把当前原厂驱动的 INF、服务名和网卡 InstanceId 保存到 `%ProgramData%\nekodrop\iwm-bind-state.json`（还原点）；
+2. 强制把 3165 切到 `winawdl_regproxy.inf`；
+3. 等待 3 秒后重新打印状态。
+
+成功标志：
+
+```text
+bound to:  register proxy (--hw-probe can use it)
+Next: nekodrop-radio-iwm.exe --hw-probe   (then -Restore).
+```
+
+如果提示 Windows 请求重启，请重启后重新执行 `-Action Status`，确认仍然显示 `register proxy`。
+
+---
+
+## 3. 抓取 CSR 快照（只读探测）
+
+> **关键**：日志输出到**标准错误 stderr**，重定向必须用 `2>`，不能用 `>`。
+> 另外，守护进程的第一个参数必须是信道号，所以命令里那个 `6` 不能省。
+
+```powershell
+& "C:\Program Files\nekodrop\radio\nekodrop-radio-iwm.exe" 6 --hw-probe 2> "$env:USERPROFILE\Desktop\iwm-probe.log"
+```
+
+> 如果你的安装目录不是默认的 `C:\Program Files\nekodrop`，把路径换成实际的 `{安装目录}\radio\nekodrop-radio-iwm.exe`。
+
+预期输出（节选）：
+
+```text
+[iwm-radio] hw-probe: opening register proxy (driver must be bound to the card)
+[iwm-radio] hw-probe: card vendor=0x00008086 device=0x00003165 BAR0 bytes=4096
+[iwm-radio] hw-probe: CSR register dump (calibration input):
+  HW_IF_CONFIG   [0x000] = 0x........
+  INT_COALESCING [0x004] = 0x........
+  INT            [0x008] = 0x........
+  ... （共 16 行，直到 DRAM_INT_TBL）
+```
+
+几种**正常**情况，不用中断：
+
+- 出现 `DMA pool unavailable` / `skipping SRAM alive handshake`：说明本机没有锁页权限，但 **CSR 快照已经完整**，照样把日志发回即可。
+- 出现 `locked N pages` / `ring layout` / `alive/ready` 相关行：说明连 DMA 窗口和握手也跑通了，更好，一并发回。
+
+需要排查的情况：
+
+- `hw-probe: regproxy open failed`：多半是步骤 2 没成功或还没重启。回到 `-Action Status` 复查。
+- `card vendor=... device=...` 不是 `8086` / `3165`：说明绑定到了别的卡，先 `-Action Restore` 再重来。
+
+---
+
+## 4. 把日志发回
+
+把桌面上的 `iwm-probe.log` **全文**贴回，包括开头的 vendor/device/BAR0 三行和全部 16 行寄存器值。
+
+这是校准的唯一输入。内容只是寄存器数值，不含个人信息，无需脱敏。
+
+---
+
+## 5. 还原网卡（务必执行）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\iwm-bind.ps1 -Action Restore
+```
+
+脚本会核对保存的 InstanceId 与当前网卡完全一致后，把原厂 INF 绑回去，然后清掉还原点。成功后 `-Action Status` 应显示：
+
+```text
+bound to:  vendor driver (not ready for --hw-probe)
+no saved vendor driver (-Bind has not been run).
+```
+
+Wi-Fi 恢复。如果提示 Windows 请求重启，重启后再 `Status` 确认一次。
+
+---
+
+## 6. 出错对照表
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `Register-proxy INF not in the driver store` | 没装过本分支的安装包。先装一遍，再绑定。 |
+| `... does not list PCI\VEN_8086&DEV_3165` | 驱动库里的 INF 是旧版。用本分支重新构建 driver 包并安装。 |
+| `Administrator rights required for -Bind` | 右键 PowerShell → 以管理员身份运行。 |
+| `No present Intel AC 3165 found` | 网卡被禁用或不在位。设备管理器启用后重试。 |
+| `current driver ... does not look like a vendor driver` | 脚本拒绝覆盖还原点。先 `-Action Restore`，或手动重装 Intel 驱动。 |
+| `Restore` 报 `card mismatch` | **不要强绑。** 把保存的 InstanceId 和当前的 InstanceId 一起发回。 |
+| `Restore` 报 saved vendor INF not found | 原厂驱动文件已不在。手动重装 Intel 驱动。 |
+| 绑定后 Wi-Fi 没恢复 | 先跑 `-Action Status`；仍不对就按上面几项排查，必要时重启。 |
+
+---
+
+## 7. 安全说明
+
+- `iwm-bind.ps1` 只接受 `PCI\VEN_8086&DEV_3165` 全 ID，会拒绝 AX201 (`43F0`)、3168 和 USB 仿冒 ID；还原时还会校验 InstanceId，不会把原厂驱动绑到别的卡上。
+- `--hw-probe` 是**只读**诊断：不启动 radio 管道、不发包。驱动会在进程退出时重放 close-ops 关掉 DMA。
+- 状态文件：`%ProgramData%\nekodrop\iwm-bind-state.json`
+- 运行日志：`%ProgramData%\nekodrop\iwm-bind.log`
+- 想在不碰硬件的情况下验证脚本逻辑，随时可以跑 `-SelfTest`（无需管理员）。
