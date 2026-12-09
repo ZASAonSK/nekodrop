@@ -358,29 +358,46 @@ class CommandChannel {
     update_sched(idx);
 
     const unsigned next = (_cur + 1) % kCmdQueueEntries;
-    if (!nic_lock(_hw)) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
-    _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
-                static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
-    // itlwm writes (qid<<8)|cur_after_increment.
-    _hw.write32(regs::HBUS_TARG_WRPTR,
-                static_cast<uint32_t>((kCmdQueue << 8) | next));
-    nic_unlock(_hw);
-    _cur = next;
+    const uint32_t doorbell = static_cast<uint32_t>((kCmdQueue << 8) | next);
 
-    if (!want_resp) return 0;
-    // Poll the RX buffers for a reply echoing (qid=9, idx). Do NOT ack
-    // CSR_INT here: the known-good bring-up path left it untouched and the
-    // reply-scan approach does not use interrupt causes at all.
-    for (unsigned p = 0; p < 2000; ++p) {
-      for (size_t b = 0; b < rb_count; ++b) {
-        CmdResponse resp;
-        if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
-                          dma::kDmaPageBytes, code, kCmdQueue, idx, resp)) {
-          return resp.status;
+    auto kick = [&]() {
+      if (!nic_lock(_hw)) return false;
+      _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
+                  static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
+      _hw.write32(regs::HBUS_TARG_WRPTR, doorbell);
+      nic_unlock(_hw);
+      return true;
+    };
+    auto scan = [&](uint32_t &status) {
+      for (unsigned p = 0; p < 1500; ++p) {
+        for (size_t b = 0; b < rb_count; ++b) {
+          CmdResponse resp;
+          if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
+                            dma::kDmaPageBytes, code, kCmdQueue, idx, resp)) {
+            status = resp.status;
+            return true;
+          }
         }
+        sleep_us(500);
       }
-      sleep_us(500);
+      return false;
+    };
+
+    if (!want_resp) {
+      if (!kick()) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
+      _cur = next;
+      return 0;
     }
+
+    // The 3165 intermittently drops the first command after ALIVE. Re-kick
+    // the SAME slot/index up to 3 times (a new index would orphan a late
+    // reply and break (qid,idx) matching -- the earlier retry bug).
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (!kick()) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
+      uint32_t status = 0;
+      if (scan(status)) { _cur = next; return status; }
+    }
+    _cur = next;
     char cb[16];
     std::snprintf(cb, sizeof(cb), "%02X", code);
     error = "cmd: no response for code 0x" + std::string(cb);
