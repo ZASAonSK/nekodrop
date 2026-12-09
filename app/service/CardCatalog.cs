@@ -79,8 +79,8 @@ public static class CardCatalog
     // BE201 (FM radio, integrated CNVi): iwxradio creates the AWDL listener only after the
     // station associates, which is what lets the firmware run both (docs/BE200.md).
     static readonly AdapterCapabilities Be201Caps = new(true, false, false, false, 0x2000);
-    /* Intel AC 3165 (8086:3165), iwm scaffold: on-demand only, no station, no
-     * fast send, no A-MPDU and no kernel driver. Inactive until Stage 3. */
+    /* Intel AC 3165 (8086:3165), iwm: on-demand monitor + inject only, no
+     * station, no fast send, no A-MPDU and no kernel driver. */
     static readonly AdapterCapabilities IwmCaps = new(false, false, false, false, 0x2000);
 
     /* The card completes no frame that waits for an acknowledgement on 2.4 GHz
@@ -176,10 +176,10 @@ public static class CardCatalog
             ProxyInf, ProxyService, ProxyProvider, MtkRadioProviders, Active: true),
         new AdapterProfile("14C3", "0608", "MediaTek", "MT7921 (RZ608)", ChipKind.Mt792x, MtkRadioOnDemandCaps,
             ProxyInf, ProxyService, ProxyProvider, MtkRadioProviders, Active: true),
-        // Intel AC 3165 (iwm scaffold, Stage 2). Listed for diagnostics only:
-        // Active=false keeps the installer from taking a card the daemon cannot drive.
-        new AdapterProfile("8086", "3165", "Intel", "AC 3165 (iwm scaffold, inactive)", ChipKind.Iwm, IwmCaps,
-            ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: false),
+        // Intel AC 3165 (iwm): the userspace driver loads the integration
+        // firmware, brings up monitor mode and speaks the radio pipe protocol.
+        new AdapterProfile("8086", "3165", "Intel", "AC 3165", ChipKind.Iwm, IwmCaps,
+            ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: true),
     ];
 
     /// <summary>The cards the service takes.</summary>
@@ -369,17 +369,19 @@ public static class CardCatalog
               RadioBackends.Chip(ChipKind.Mt7925).ChannelFor(149, "JP") == 149 && RadioBackends.Chip(ChipKind.Mt7902).ChannelFor(6, "TW") == 6,
               "chip start channels");
 
-        // The Intel IDs checked below, plus the Ma AX211 (7E40), BE200, RTL8852CE, RTL8852BE (B852/B85B),
-        // RTL8922AE, MT7902, MT7925 and its RZ717 ID (#195), four MT7922/MT7921 IDs and three MT7927 IDs: 33 active profiles.
-        // 8086:3165 is listed but inactive (iwm scaffold), so it is not taken by the service.
+        // The Intel IDs checked below, plus AC 3165 (iwm), the Ma AX211 (7E40), BE200,
+        // RTL8852CE, RTL8852BE (B852/B85B), RTL8922AE, MT7902, MT7925 and its RZ717
+        // ID (#195), four MT7922/MT7921 IDs and three MT7927 IDs: 34 active profiles.
         string[] intel = ["43F0", "A0F0", "02F0", "06F0", "34F0", "3DF0", "4DF0",
                           "2723", "2725", "7A70", "7AF0", "51F0", "51F1", "54F0", "7F70", "7740", "A840", "7E40"];
-        Check(ActiveProfiles.Count == intel.Length + 15, $"{ActiveProfiles.Count} active profiles, expected {intel.Length + 15}");
-        Check(AllProfiles.Count == ActiveProfiles.Count + 1, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count + 1}");
-        var iwmScaffold = AllProfiles.FirstOrDefault(p => p.VendorId == "8086" && p.DeviceId == "3165");
-        Check(iwmScaffold is { Active: false, Chip: ChipKind.Iwm, VendorName: "Intel" } &&
-              !iwmScaffold.Capabilities.SupportsConcurrentWifi && iwmScaffold.Capabilities.MinBarBytes == 0x2000,
-              "8086:3165 must stay an inactive iwm scaffold");
+        Check(ActiveProfiles.Count == intel.Length + 16, $"{ActiveProfiles.Count} active profiles, expected {intel.Length + 16}");
+        Check(AllProfiles.Count == ActiveProfiles.Count, $"{AllProfiles.Count} total profiles, expected {ActiveProfiles.Count}");
+        var iwm = AllProfiles.FirstOrDefault(p => p.VendorId == "8086" && p.DeviceId == "3165");
+        Check(iwm is { Active: true, Chip: ChipKind.Iwm, VendorName: "Intel" } &&
+              !iwm.Capabilities.SupportsConcurrentWifi && iwm.Capabilities.MinBarBytes == 0x2000,
+              "8086:3165 must be an active iwm monitor/inject card");
+        Check(MatchActive("PCI\\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\\3&11583659&0&A3") == iwm,
+              "8086:3165 is taken by the service");
         foreach (var dev in intel)
         {
             var subsystem = dev == "A840" ? "00E4" : "0090"; // A840 with 0090 is an AX211, checked below

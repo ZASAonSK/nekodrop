@@ -65,9 +65,9 @@ public sealed class IwxChip : IChipModule
 }
 
 /// <summary>
-/// Intel 7000-series (AC 3165 / 3168): a scaffold module for Stage 2 only.
-/// The daemon refuses to touch hardware until the iwm firmware and DMA path
-/// are ported; no experimental radio option is advertised for it.
+/// Intel 7000-series (AC 3165 / 3168): the integration firmware must be passed
+/// explicitly; the daemon loads iwm-7265-17 / iwm-3168-29 from radio/iwm-firmware.
+/// Only bare monitor + inject are advertised (no station, aggregation or BT).
 /// </summary>
 public sealed class IwmChip : IChipModule
 {
@@ -77,4 +77,11 @@ public sealed class IwmChip : IChipModule
     public ChipTraits Traits { get; } = new() { Stop = RadioStop.QuitCheckExit };
     public bool TakesBtCoex => false;
     public RadioOptions Supported(AdapterProfile profile) => RadioOptions.None;
+
+    /// <summary>--firmware points at the itlwm-format ucode files installed beside the radio.</summary>
+    public IEnumerable<string> ChipArgs(RadioStart s)
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "radio", "iwm-firmware");
+        return Directory.Exists(dir) ? ["--firmware", dir] : [];
+    }
 }

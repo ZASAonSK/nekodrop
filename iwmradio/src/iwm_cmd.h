@@ -201,7 +201,8 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
       out.payload_len = payload_len;
       out.error_type = payload_len >= 4 ? rd32le(payload) : 0;
       out.error_cmd_id = payload_len >= 5 ? payload[4] : 0;
-      out.status = out.error_type;
+      // Use a sentinel callers can never mistake for a firmware status word.
+      out.status = 0xFFFFFFFEu;
       return true;
     }
     if (code == want_code && idx == want_idx && qid_ok) {
