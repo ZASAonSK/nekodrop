@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -628,7 +629,12 @@ class CommandChannel {
       return true;
     };
     auto scan = [&](uint32_t &status) {
-      for (unsigned p = 0; p < 1500; ++p) {
+      // Bounded by wall time: sleep_us(500) can take ~15 ms on Windows, so
+      // 1500 polls were ~20 s per attempt and a dead ucode stalled bring-up
+      // for a minute, past the service's readiness deadline.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+      for (unsigned p = 0; std::chrono::steady_clock::now() < deadline; ++p) {
+        (void)p;
         for (size_t b = 0; b < rb_count; ++b) {
           CmdResponse resp;
           if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,

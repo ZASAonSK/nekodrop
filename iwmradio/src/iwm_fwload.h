@@ -158,6 +158,7 @@ struct Result {
   std::string error;
   BringUpLog log;
   uint32_t sched_base = 0; // alive_resp.scd_base_ptr, needed by post_alive
+  uint32_t error_table = 0; // alive_resp.error_event_table_ptr (assert dumps)
 };
 
 // A minimal RX ring used only to catch the firmware's IWM_ALIVE notification.
@@ -792,6 +793,7 @@ inline Result load_ucode_wait_alive(HwAccess &hw, const FwImage &image,
     }
   }
   r.sched_base = ai.scd_base_ptr;
+  r.error_table = ai.error_event_table_ptr;
   log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
           std::to_string(ai.api_minor) + " scd=0x" +
           [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", ai.scd_base_ptr); return std::string(b); }());
@@ -819,6 +821,7 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
                                         log, r.error);
   r.stage = loaded.stage;
   r.sched_base = loaded.sched_base;
+  r.error_table = loaded.error_table;
   // load_ucode_wait_alive reports through the r.error reference; only take
   // loaded.error when it carries text, or the reason is wiped to "".
   if (!loaded.error.empty()) r.error = loaded.error;

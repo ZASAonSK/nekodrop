@@ -153,6 +153,7 @@ class IwmRadioSession {
     for (const auto &line : r.log.lines) L(line);
     if (!r.ok()) { error = "INIT bring_up: " + r.error; L(error); return false; }
     L("INIT ucode ALIVE/READY ok");
+    _err_table = r.error_table;
 
     DmaBuf sched = seg_buf("sched");
     fwload::BringUpLog plog;
@@ -209,6 +210,7 @@ class IwmRadioSession {
         rt_log, error);
     for (const auto &line : rt_log.lines) L(line);
     if (!rr.ok()) { error = "REGULAR bring_up: " + (rr.error.empty() ? error : rr.error); L(error); return false; }
+    _err_table = rr.error_table;
     L("REGULAR ucode ALIVE/READY ok");
 
     fwload::BringUpLog plog2;
@@ -495,14 +497,41 @@ class IwmRadioSession {
                     bool want_resp = false) {
     const uint32_t status = _cmd->send(code, 0, payload, len, want_resp,
                                        *_rx.buffers, _rx.rb_count, error);
+    // A fire-and-forget command gets no reply, so a ucode assert it causes
+    // would only show up later. Check the SW_ERR/HW_ERR causes after every
+    // command and name the command that killed the firmware.
+    if (!want_resp) sleep_us_ms(5);
+    const uint32_t csr_int = _access.read32(regs::CSR_INT);
+    if (csr_int & (regs::CSR_INT_BIT_SW_ERR | regs::CSR_INT_BIT_HW_ERR)) {
+      char b[96];
+      std::snprintf(b, sizeof(b), " -> firmware error after this command (CSR_INT=0x%08X)", csr_int);
+      L(std::string(name) + b);
+      dump_fw_error();
+      error = std::string("firmware error after ") + name;
+      return false;
+    }
     if (status == 0xFFFFFFFFu || status == 0xFFFFFFFEu || status > 1u) {
       char b[16];
       std::snprintf(b, sizeof(b), "0x%08X", status);
       L(std::string(name) + " FAILED status=" + b + ": " + error);
+      dump_fw_error();
       return false;
     }
     L(std::string(name) + (want_resp ? " ok (reply)" : " sent"));
     return true;
+  }
+
+  static void sleep_us_ms(unsigned ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  }
+  void dump_fw_error() {
+    char b[64];
+    std::snprintf(b, sizeof(b), "fw state: CSR_INT=0x%08X GP_CNTRL=0x%08X",
+                  _access.read32(regs::CSR_INT), _access.read32(regs::CSR_GP_CNTRL));
+    L(b);
+    fwload::BringUpLog dl;
+    fwload::dump_error_table(_access, _err_table, dl);
+    for (const auto &line : dl.lines) L(line);
   }
 
   void build_layout() {
@@ -567,6 +596,7 @@ class IwmRadioSession {
   RingLayout _layout;
   DmaBuf _scratch;
   uint64_t _kw_pa = 0; // FH keep-warm page (FH_KW_MEM_ADDR_REG)
+  uint32_t _err_table = 0; // REGULAR ucode error_event_table_ptr
   fwload::RxAliveRing _rx;
   std::unique_ptr<cmd::CommandChannel> _cmd;
   std::unordered_set<uint64_t> _seen;
