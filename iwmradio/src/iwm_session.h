@@ -38,6 +38,17 @@
 
 namespace iwm {
 
+// Bring the dma:: helpers into this namespace so the session reads cleanly.
+using dma::AweDmaPool;
+using dma::DmaBuf;
+using dma::DmaSegment;
+using dma::RingLayout;
+using dma::kDmaPageBytes;
+using dma::kRxBufferBytes;
+using dma::kRxRingEntries;
+using dma::kRxRbdBytes;
+using dma::kTfdBytes;
+
 // Parsed 802.11 frame delivered from the RX ring. Layout matches RxFrame's
 // needs; radio_main converts to the pipe's radiotap framing.
 struct MonFrame {
@@ -232,13 +243,13 @@ class IwmRadioSession {
     _layout.segments.push_back({"fw-scratch", scratch_pages * kDmaPageBytes,
                                 scratch_pages, scratch_pages});
     _layout.segments.push_back({"rx-rbd", kRxRb * kRxRbdBytes,
-                                detail::pages_for(kRxRb * kRxRbdBytes), 1});
+                                dma::detail::pages_for(kRxRb * kRxRbdBytes), 1});
     _layout.segments.push_back({"rx-status", kDmaPageBytes, 1, 1});
     _layout.segments.push_back({"rx-buffers", kRxRb * kRxBufferBytes, kRxRb, 1});
-    const size_t sched_pages = detail::pages_for(kBcTableBytes);
+    const size_t sched_pages = dma::detail::pages_for(kBcTableBytes);
     _layout.segments.push_back({"sched", sched_pages * kDmaPageBytes,
                                 sched_pages, sched_pages});
-    const size_t ring_pages = detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes);
+    const size_t ring_pages = dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes);
     _layout.segments.push_back({"cmd-ring", cmd::kCmdQueueEntries * kTfdBytes,
                                 ring_pages, ring_pages});
     _layout.segments.push_back({"cmd-slots", cmd::kCmdQueueEntries * kDmaPageBytes,
