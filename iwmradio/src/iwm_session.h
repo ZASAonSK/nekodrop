@@ -303,7 +303,7 @@ class IwmRadioSession {
         if (code == REPLY_RX_MPDU_CMD && flen > 8 + kMpduDescBytes) {
           const uint8_t *desc = rb + off + 8;
           const uint16_t mpdu_len = rd16le(desc);
-          const uint16_t dstatus = rd16le(desc + 18); // status field in desc
+          const uint16_t dstatus = rd16le(desc + 12); // iwm_rx_mpdu_desc.status
           constexpr uint16_t kCrcOk = 0x01, kOverrunOk = 0x02;
           if (mpdu_len && (dstatus & (kCrcOk | kOverrunOk)) == (kCrcOk | kOverrunOk) &&
               off + 8 + kMpduDescBytes + mpdu_len <= kDmaPageBytes) {

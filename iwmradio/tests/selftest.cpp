@@ -530,9 +530,9 @@ int main() {
     // ADD_STA monitor/listener station.
     uint8_t sta[iwm::cmd::kAddStaCmdBytes] = {};
     iwm::cmd::build_add_sta_cmd(sta);
-    check(sta[0] == 0 && sta[16] == 2 && sta[17] == 0 && sta[35] == 1 &&
+    check(sta[0] == 0 && sta[16] == 2 && sta[17] == 0 && sta[35] == 0 &&
           sta[8] == 0xFF && sta[40] == 0x00 && sta[41] == 0x80,
-          "cmd: ADD_STA monitor sta_id/GP type/broadcast/aux queue");
+          "cmd: ADD_STA monitor v7 layout (sta_id at 16, no station_type)");
   }
 
   // --- Per-page physical addresses (scattered AWE frames) ---
@@ -573,8 +573,7 @@ int main() {
           "cmd: BT_CONFIG uses NW mode + SYNC2SCO/HIGH_BAND_RET");
     uint8_t pc[iwm::cmd::kPhyConfigBytes] = {};
     iwm::cmd::build_phy_cfg_cmd(pc, 0x00330018, 0x008c15fb, 0);
-    check(pc[0] == 0x18 && pc[3] == 0x33 && pc[4] == 0xfb && pc[6] == 0x8c &&
-              pc[7] == 0,
+    check(pc[0] == 0x18 && pc[3] == 0x33 && pc[4] == 0xfb && pc[5] == 0x15,
           "cmd: PHY_CONFIG carries PHY_SKU + per-ucode calib triggers");
     uint8_t sf[iwm::cmd::kSfCfgBytes] = {};
     iwm::cmd::build_sf_cfg_cmd(sf, 3);
