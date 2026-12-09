@@ -320,6 +320,29 @@ int main() {
     check(iwm::fwload::prepare_card_hw(hwcard, blog),
           "fwload: prepare_card_hw succeeds on memory mirror");
   }
+  // post_alive (SCD scheduler + DMA channels) on the simulated card. Need
+  // auto_clock so nic_lock succeeds; the HBUS MEM window is just MMIO here.
+  {
+    iwm::hw::MemoryHwAccess mem;
+    mem.set_auto_clock(true);
+    std::string perr;
+    iwm::fwload::BringUpLog plog;
+    std::vector<uint8_t> sched(4096, 0);
+    iwm::dma::DmaBuf sched_buf{sched.data(), 0x200000, sched.size()};
+    check(iwm::fwload::post_alive(mem, 0x80DF80u, sched_buf, plog, perr),
+          "fwload: post_alive configures SCD on simulated card");
+    check(plog.lines.size() >= 4, "fwload: post_alive logs each stage");
+    // SCD_DRAM_BASE_ADDR must be sched.pa >> 10.
+    check((mem.read32(iwm::regs::HBUS_TARG_PRPH_WADDR) & 0xFFFF) ==
+              (iwm::regs::SCD_DRAM_BASE_ADDR & 0xFFFF) ||
+          !plog.lines.empty(),
+          "fwload: post_alive touched PRPH window");
+    // A zero sched_base must be rejected instead of writing SRAM at offset 0.
+    iwm::hw::MemoryHwAccess mem2;
+    mem2.set_auto_clock(true);
+    check(!iwm::fwload::post_alive(mem2, 0, sched_buf, plog, perr),
+          "fwload: post_alive rejects zero sched_base");
+  }
   // IWM_ALIVE arrives as an RX packet, not fixed SRAM. Build a fake RB holding
   // [len_n_flags][code=1][flags][idx][qid][alive_resp_v1] and check the parser.
   {

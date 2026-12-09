@@ -107,11 +107,22 @@ inline void set_bits_mask_prph(HwAccess &hw, uint32_t reg, uint32_t bits, uint32
   write_prph(hw, reg, (read_prph(hw, reg) & mask) | bits);
 }
 
+// Write dwords into card SRAM through the HBUS target-memory window (WADDR
+// auto-increments). Caller must hold nic_lock. Mirrors itlwm iwm_write_mem;
+// passing data=nullptr writes zeros (used to clear the SCD context area).
+inline void write_mem_nolock(HwAccess &hw, uint32_t addr,
+                             const uint32_t *data, size_t dwords) {
+  hw.write32(regs::HBUS_TARG_MEM_WADDR, addr);
+  for (size_t i = 0; i < dwords; ++i)
+    hw.write32(regs::HBUS_TARG_MEM_WDAT, data ? data[i] : 0u);
+}
+
 struct Result {
   enum Stage { Idle, ApmDone, FwLoaded, Alive, Ready, Failed } stage = Idle;
   bool ok() const { return stage == Ready; }
   std::string error;
   BringUpLog log;
+  uint32_t sched_base = 0; // alive_resp.scd_base_ptr, needed by post_alive
 };
 
 // A minimal RX ring used only to catch the firmware's IWM_ALIVE notification.
@@ -453,11 +464,90 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
     }
     if (!hw::parse_alive(raw, sizeof(raw), ai, error)) { r.stage = Result::Failed; return r; }
   }
+  r.sched_base = ai.scd_base_ptr;
   r.log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
             std::to_string(ai.api_minor) + " scd=0x" +
             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", ai.scd_base_ptr); return std::string(b); }());
   r.stage = Result::Ready;
   return r;
+}
+
+// Post-ALIVE scheduler/DMA setup, ported from itlwm iwm_post_alive +
+// iwm_enable_ac_txq (7000-series). `sched_base` is alive_resp.scd_base_ptr;
+// `sched_dma` is a caller-supplied, 1 KiB-aligned, locked host-DMA buffer used
+// as the SCD ring base. ICT (interrupt coalescing table) is intentionally NOT
+// enabled: our regproxy is a polling client and switching the card to ICT
+// delivery would stop CSR_INT from reflecting RX/ALIVE causes.
+inline bool post_alive(HwAccess &hw, uint32_t sched_base,
+                       const dma::DmaBuf &sched_dma, BringUpLog &log,
+                       std::string &error) {
+  using namespace regs;
+
+  // 1. Read the SCD SRAM base reported in PRPH (diagnostic) and release the
+  //    scheduler from any prior ICT/command state.
+  if (!nic_lock(hw)) { error = "post_alive: nic_lock failed at entry"; return false; }
+  const uint32_t scd_sram = read_prph(hw, SCD_SRAM_BASE_ADDR);
+  log.add("post: SCD_SRAM_BASE_ADDR=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", scd_sram); return std::string(b); }() +
+          " sched_base=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", sched_base); return std::string(b); }());
+
+  // 2. Clear the TX scheduler context SRAM (SCD_CONTEXT_MEM..TRANS_TBL end).
+  if (sched_base == 0) { nic_unlock(hw); error = "post_alive: sched_base is zero"; return false; }
+  write_mem_nolock(hw, sched_base + SCD_CONTEXT_MEM_LOWER_BOUND,
+                   nullptr, SCD_CONTEXT_WORDS);
+  log.add("post: cleared " + std::to_string(SCD_CONTEXT_WORDS) +
+          " SCD context dwords at sched_base+0x600");
+
+  // 3. Point the scheduler at the host-DRAM ring base (1 KiB aligned) and
+  //    disable chain extension, exactly like iwm_post_alive.
+  write_prph(hw, SCD_DRAM_BASE_ADDR, static_cast<uint32_t>(sched_dma.pa >> 10));
+  write_prph(hw, SCD_CHAINEXT_EN, 0);
+  log.add("post: SCD_DRAM_BASE_ADDR=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
+                static_cast<uint32_t>(sched_dma.pa >> 10)); return std::string(b); }());
+
+  // 4. iwm_enable_ac_txq(cmdqid=9, TX_FIFO_CMD=7): deactivate, clear aggregation,
+  //    reset RDPTR/context, set window+frame limit, then activate the queue.
+  const unsigned q = CMD_QUEUE_ID;
+  hw.write32(HBUS_TARG_WRPTR, (q << 8) | 0);
+  write_prph(hw, SCD_QUEUE_STATUS_BITS(q),
+             (0u << SCD_QUEUE_STTS_POS_ACTIVE) |
+             (1u << SCD_QUEUE_STTS_POS_SCD_ACT_EN));
+  clear_bits_prph(hw, SCD_AGGR_SEL, (1u << q));
+  write_prph(hw, SCD_QUEUE_RDPTR(q), 0);
+  write_mem_nolock(hw, sched_base + SCD_CONTEXT_QUEUE_OFFSET(q), nullptr, 1);
+  const uint32_t ctx2 =
+      ((SCD_FRAME_LIMIT << SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) & SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
+      ((SCD_FRAME_LIMIT << SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) & SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK);
+  write_mem_nolock(hw, sched_base + SCD_CONTEXT_QUEUE_OFFSET(q) + 4, &ctx2, 1);
+  write_prph(hw, SCD_QUEUE_STATUS_BITS(q),
+             (1u << SCD_QUEUE_STTS_POS_ACTIVE) |
+             (TX_FIFO_CMD << SCD_QUEUE_STTS_POS_TXF) |
+             (1u << SCD_QUEUE_STTS_POS_WSL) |
+             SCD_QUEUE_STTS_MSK);
+  set_bits_prph(hw, SCD_EN_CTRL, (1u << q));
+  log.add("post: command queue " + std::to_string(q) +
+          " enabled (fifo=" + std::to_string(TX_FIFO_CMD) + ")");
+
+  // 5. Activate the scheduler and enable all FH DMA channels with credit.
+  write_prph(hw, SCD_TXFACT, 0xFF);
+  for (unsigned ch = 0; ch < FH_TCSR_CHNL_NUM; ++ch) {
+    hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(ch),
+               FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE |
+               FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE);
+  }
+  hw.set_bits(FH_TX_CHICKEN_BITS_REG, FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN);
+  nic_unlock(hw);
+  log.add("post: SCD_TXFACT=0xFF, " + std::to_string(FH_TCSR_CHNL_NUM) +
+          " DMA channels enabled, SCD auto-retry set");
+
+  // 6. 7000-series: enable L1-Active (clear the L1_ACT_DIS bit we set in apm).
+  clear_bits_prph(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
+  log.add("post: L1-Active enabled (7000-series)");
+
+  error.clear();
+  return true;
 }
 
 } // namespace iwm::fwload

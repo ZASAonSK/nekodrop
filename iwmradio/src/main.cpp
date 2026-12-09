@@ -46,6 +46,7 @@ struct Options {
   bool hw_skeleton = false;
   bool hw_probe = false;
   bool fw_bringup = false;
+  bool post_alive = false;
   bool verbose = false;
 };
 
@@ -73,6 +74,8 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.hw_probe = true;
     } else if (std::strcmp(a, "--fw-bringup") == 0) {
       o.fw_bringup = true;
+    } else if (std::strcmp(a, "--post-alive") == 0) {
+      o.post_alive = true;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -87,7 +90,7 @@ bool parse_options(int argc, char **argv, Options &o) {
 // alive/ready, logging every stage's CSR state. This is the gate before a real
 // monitor-mode port: it proves the card accepts its firmware. It does NOT start
 // the radio pipe or transmit frames.
-int run_fw_bringup(const std::string &firmware_dir) {
+int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive) {
   log_line("fw-bringup: opening register proxy (driver must be bound to the card)");
   RegProxy proxy;
   std::string error;
@@ -175,6 +178,8 @@ int run_fw_bringup(const std::string &firmware_dir) {
   layout.segments.push_back({"rx-status", iwm::dma::kDmaPageBytes, 1, 1});
   layout.segments.push_back({"rx-buffers", kRxRb * iwm::dma::kRxBufferBytes,
                              kRxRb, 1});
+  // 1 KiB-aligned host-DMA buffer for the SCD ring base used by post_alive.
+  layout.segments.push_back({"sched", iwm::dma::kDmaPageBytes, 1, 1});
   if (!pool.map(layout, error)) {
     log_line("fw-bringup: AWE map failed: " + error);
     return 1;
@@ -199,8 +204,32 @@ int run_fw_bringup(const std::string &firmware_dir) {
   for (const auto &line : r.log.lines) log_line(line);
   log_line("fw-bringup: stage=" + std::to_string(static_cast<int>(r.stage)) +
            " result=" + (r.ok() ? "READY" : "NOT READY"));
-  if (!r.ok()) log_line("fw-bringup: " + r.error);
-  return r.ok() ? 0 : 1;
+  if (!r.ok()) { log_line("fw-bringup: " + r.error); return 1; }
+
+  // post_alive: configure the TX scheduler (SCD) and enable DMA channels so
+  // the card is ready for frames, mirroring itlwm iwm_post_alive. ICT is left
+  // off deliberately (regproxy polls CSR_INT). Controlled by --post-alive so
+  // the bring-up milestone stays independently verifiable.
+  if (do_post_alive) {
+    const iwm::dma::DmaSegment *sched_seg = find_seg("sched");
+    if (!sched_seg || !sched_seg->mapped()) {
+      log_line("post-alive: sched DMA buffer not mapped");
+      return 1;
+    }
+    const iwm::dma::DmaBuf sched{sched_seg->va, sched_seg->pa, sched_seg->bytes};
+    std::string perr;
+    iwm::fwload::BringUpLog plog;
+    if (!iwm::fwload::post_alive(access, r.sched_base, sched, plog, perr)) {
+      for (const auto &line : plog.lines) log_line(line);
+      log_line("post-alive: FAILED: " + perr);
+      return 1;
+    }
+    for (const auto &line : plog.lines) log_line(line);
+    log_line("post-alive: OK (SCD + DMA channels configured)");
+  } else {
+    log_line("post-alive: skipped (pass --post-alive to configure SCD/DMA)");
+  }
+  return 0;
 }
 
 // --hw-probe: one-shot, read-mostly diagnostic against a real card. Opens the
@@ -355,7 +384,8 @@ int main(int argc, char **argv) {
                  "  --scaffold runs the pipe without hardware (tests only)\n"
                  "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n"
                  "  --hw-probe  one-shot read-only diagnostic on a real bound card\n"
-                 "  --fw-bringup staged firmware upload + alive on a real bound card (needs --firmware)\n",
+                 "  --fw-bringup staged firmware upload + alive on a real bound card (needs --firmware)\n"
+                 "  --post-alive with --fw-bringup: configure SCD scheduler + DMA channels after READY\n",
                  argv[0]);
     return 2;
   }
@@ -370,7 +400,7 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "--fw-bringup requires --firmware DIR\n");
       return 2;
     }
-    return run_fw_bringup(opt.firmware_dir);
+    return run_fw_bringup(opt.firmware_dir, opt.post_alive);
   }
   if (opt.hw_probe) return run_hw_probe();
   SetConsoleCtrlHandler(on_console, TRUE);

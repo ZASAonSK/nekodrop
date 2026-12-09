@@ -93,6 +93,13 @@ constexpr uint32_t HBUS_TARG_PRPH_RADDR = HBUS_BASE + 0x048;
 constexpr uint32_t HBUS_TARG_PRPH_WDAT  = HBUS_BASE + 0x04C;
 constexpr uint32_t HBUS_TARG_PRPH_RDAT  = HBUS_BASE + 0x050;
 constexpr uint32_t PRPH_DWORD_CNT = 3u << 24; // (#bytes - 1) = 3 for a dword
+// HBUS target-memory window: write an SRAM address to WADDR (auto-increments)
+// then stream dwords into WDAT. Mirrors itlwm iwm_write_mem().
+constexpr uint32_t HBUS_TARG_MEM_RADDR = HBUS_BASE + 0x00C;
+constexpr uint32_t HBUS_TARG_MEM_WADDR = HBUS_BASE + 0x010;
+constexpr uint32_t HBUS_TARG_MEM_WDAT  = HBUS_BASE + 0x018;
+constexpr uint32_t HBUS_TARG_MEM_RDAT  = HBUS_BASE + 0x01C;
+constexpr uint32_t HBUS_TARG_WRPTR     = HBUS_BASE + 0x060;
 // APMG peripheral registers (PRPH_BASE=0, APMG_BASE=0x3000).
 constexpr uint32_t APMG_CLK_EN_REG        = 0x3004;
 constexpr uint32_t APMG_CLK_VAL_DMA_CLK_RQT = 0x00000200;
@@ -220,6 +227,47 @@ constexpr uint32_t FW_SUBTYPE_FULL_FEATURE = 0;
 // Notification IDs used on the ready path.
 constexpr uint8_t  NOTIF_ALIVE        = 0x1;  // IWM_ALIVE: uCode posts alive_resp_v1 as an RX packet
 constexpr uint32_t INIT_COMPLETE_NOTIF = 0x4;
+// ---- TX scheduler (SCD) -- post_alive, 7000-series -------------------------
+// IWM_SCD_BASE = IWM_PRPH_BASE(0) + 0xa02c00. These are PRPH addresses.
+constexpr uint32_t SCD_BASE = 0xA02C00;
+constexpr uint32_t SCD_SRAM_BASE_ADDR = SCD_BASE + 0x000;
+constexpr uint32_t SCD_DRAM_BASE_ADDR = SCD_BASE + 0x008;
+constexpr uint32_t SCD_TXFACT         = SCD_BASE + 0x010;
+constexpr uint32_t SCD_EN_CTRL        = SCD_BASE + 0x254;
+constexpr uint32_t SCD_CHAINEXT_EN    = SCD_BASE + 0x244;
+constexpr uint32_t SCD_AGGR_SEL       = SCD_BASE + 0x248;
+inline uint32_t SCD_QUEUE_RDPTR(unsigned q) {
+  return q < 20 ? SCD_BASE + 0x068 + q * 4 : SCD_BASE + 0x2B4 + q * 4;
+}
+inline uint32_t SCD_QUEUE_STATUS_BITS(unsigned q) {
+  return q < 20 ? SCD_BASE + 0x10C + q * 4 : SCD_BASE + 0x334 + q * 4;
+}
+// SCD context SRAM offsets, relative to sched_base (alive_resp.scd_base_ptr).
+constexpr uint32_t SCD_CONTEXT_MEM_LOWER_BOUND = 0x600;
+constexpr uint32_t SCD_TRANS_TBL_MEM_UPPER_BOUND = 0x808;
+constexpr uint32_t SCD_CONTEXT_WORDS =
+    (SCD_TRANS_TBL_MEM_UPPER_BOUND - SCD_CONTEXT_MEM_LOWER_BOUND) / 4; // 130
+inline uint32_t SCD_CONTEXT_QUEUE_OFFSET(unsigned q) {
+  return SCD_CONTEXT_MEM_LOWER_BOUND + q * 8;
+}
+// Queue status-bit fields (IWM_SCD_QUEUE_STTS_REG_*).
+constexpr uint32_t SCD_QUEUE_STTS_POS_TXF      = 0;
+constexpr uint32_t SCD_QUEUE_STTS_POS_ACTIVE   = 3;
+constexpr uint32_t SCD_QUEUE_STTS_POS_WSL      = 4;
+constexpr uint32_t SCD_QUEUE_STTS_POS_SCD_ACT_EN = 19;
+constexpr uint32_t SCD_QUEUE_STTS_MSK          = 0x017F0000;
+constexpr uint32_t SCD_QUEUE_CTX_REG2_WIN_SIZE_POS = 0;
+constexpr uint32_t SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK = 0x0000007F;
+constexpr uint32_t SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS = 16;
+constexpr uint32_t SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK = 0x007F0000;
+constexpr uint32_t SCD_FRAME_LIMIT = 64;
+// Command queue and FIFO (non-DQA 7000 path): IWM_CMD_QUEUE=9, TX_FIFO_CMD=7.
+constexpr uint32_t CMD_QUEUE_ID = 9;
+constexpr uint32_t TX_FIFO_CMD  = 7;
+// SCD auto-retry chicken bit (FH_TX_CHICKEN_BITS_REG).
+constexpr uint32_t FH_TX_CHICKEN_BITS_REG = FH_MEM_LOWER_BOUND + 0xE98;
+constexpr uint32_t FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN = 0x00000002;
+
 // Shared-memory offsets are reported by the firmware, not fixed here.
 // These anchors are kept for the offline memory mirror in iwm_hw.h.
 constexpr uint32_t ALIVE_OFF           = 0x0000;

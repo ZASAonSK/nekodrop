@@ -1,6 +1,8 @@
 #requires -RunAsAdministrator
 # One-shot 3165 firmware bring-up: privilege precheck -> bind -> --fw-bringup
 # -> restore. Guarantees restore via try/finally. Logs to Desktop\iwm-fw.log.
+# By default also runs post_alive (SCD scheduler + DMA channels) after READY.
+param([switch]$NoPostAlive)
 $ErrorActionPreference = 'Stop'
 $root   = Split-Path -Parent $PSScriptRoot          # scripts/
 $bind   = Join-Path $root 'iwm-bind.ps1'
@@ -62,13 +64,15 @@ try {
     throw 'card not bound to register proxy after Bind; refusing to run'
   }
 
-  Say '--- running staged firmware bring-up (apm -> fwload -> alive) ---'
+  $extra = @()
+  if (-not $NoPostAlive) { $extra += '--post-alive' }
+  Say ('--- running staged firmware bring-up (apm -> fwload -> alive' + $(if (-not $NoPostAlive) { ' -> post_alive' } else { '' }) + ') ---')
   if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   $fwExit = -1
   try {
-    & $radio 6 --fw-bringup --firmware $fwDir 2> $log
+    & $radio 6 --fw-bringup --firmware $fwDir @extra 2> $log
     $fwExit = $LASTEXITCODE
   } finally {
     $ErrorActionPreference = $prevEap
