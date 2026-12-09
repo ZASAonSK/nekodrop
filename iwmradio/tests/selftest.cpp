@@ -526,6 +526,13 @@ int main() {
     check(bind[4] == 1 && bind[12] == 0xFF && bind[13] == 0xFF &&
           bind[20] == 0,
           "cmd: BINDING action=ADD, invalid macs, phy=0");
+
+    // ADD_STA monitor/listener station.
+    uint8_t sta[iwm::cmd::kAddStaCmdBytes] = {};
+    iwm::cmd::build_add_sta_cmd(sta);
+    check(sta[0] == 0 && sta[17] == 2 && sta[35] == 1 &&
+          sta[8] == 0xFF && sta[40] == 0x00 && sta[41] == 0x80,
+          "cmd: ADD_STA monitor sta_id/GP type/broadcast/aux queue");
   }
 
   // --- Per-page physical addresses (scattered AWE frames) ---

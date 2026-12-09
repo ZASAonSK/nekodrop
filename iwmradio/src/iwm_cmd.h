@@ -262,6 +262,34 @@ inline void build_binding_cmd(uint8_t out[kBindingCmdBytes]) {
   w32(20, 0);          // phy = PHY(0,0)
 }
 
+// REPLY_ADD_STA (0x18), struct iwm_add_sta_cmd (48 B), monitor/listener flavour
+// (itlwm iwm_add_sta_cmd with ic_opmode == IEEE80211_M_MONITOR):
+//   sta_id = IWM_MONITOR_STA_ID(2), station_type = GENERAL_PURPOSE(1),
+//   addr = broadcast, tfd_queue_msk = 1 << IWM_AUX_QUEUE(15).
+// This station is what makes the uCode deliver RX frames to the host in
+// monitor mode; without it only ALIVE/notifications arrive.
+constexpr size_t kAddStaCmdBytes = 48;
+inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
+  std::memset(out, 0, kAddStaCmdBytes);
+  auto w16 = [&](size_t off, uint16_t v) {
+    out[off] = static_cast<uint8_t>(v);
+    out[off + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  out[0] = 0;                             // add_modify = ADD
+  out[1] = 0;                             // awake_acs
+  w16(2, 0xFFFF);                         // tid_disable_tx = all (no BA)
+  w32(4, 0);                              // mac_id_n_color = MAC(0,0)
+  std::memset(out + 8, 0xFF, 6);          // addr = broadcast (etheranyaddr)
+  out[17] = 2;                            // sta_id = IWM_MONITOR_STA_ID
+  out[18] = 0;                            // modify_mask
+  // station_flags / station_flags_msk left 0: no aggregation in monitor.
+  out[35] = 1;                            // station_type = IWM_STA_GENERAL_PURPOSE
+  w32(40, 1u << 15);                      // tfd_queue_msk = 1 << IWM_AUX_QUEUE
+}
+
 // Diagnostic: dump the RX status and the first bytes of each receive buffer
 // so a real-card run reveals whether a reply landed and where. Only RBs whose
 // len_n_flags looks valid (not all-ones) are shown.

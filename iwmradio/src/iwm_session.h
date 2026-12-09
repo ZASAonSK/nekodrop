@@ -163,6 +163,13 @@ class IwmRadioSession {
     std::vector<uint8_t> bind(cmd::kBindingCmdBytes, 0);
     cmd::build_binding_cmd(bind.data());
     _cmd->send(0x2b, 0, bind.data(), bind.size(), false, *_rx.buffers, _rx.rb_count, error);
+
+    // ADD_STA (0x18) monitor/listener station: without this the uCode does not
+    // deliver 802.11 frames to the RX ring (only ALIVE/notifications arrive).
+    std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
+    cmd::build_add_sta_cmd(sta.data());
+    _cmd->send(0x18, 0, sta.data(), sta.size(), false, *_rx.buffers, _rx.rb_count, error);
+    L("session: ADD_STA monitor station sent");
     L("session: monitor contexts set on channel " + std::to_string(channel));
 
     _channel = channel;
