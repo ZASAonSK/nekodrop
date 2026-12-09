@@ -107,6 +107,35 @@ inline void set_bits_mask_prph(HwAccess &hw, uint32_t reg, uint32_t bits, uint32
   write_prph(hw, reg, (read_prph(hw, reg) & mask) | bits);
 }
 
+// PRPH registers are only reachable while MAC access is granted; without it
+// reads return junk and writes are dropped silently. Linux iwl_set_bits_prph()
+// and friends grab NIC access themselves, so these do too, for callers that
+// do not already hold nic_lock. They return false when access was not granted.
+inline bool set_bits_prph_locked(HwAccess &hw, uint32_t reg, uint32_t bits) {
+  if (!nic_lock(hw)) return false;
+  set_bits_prph(hw, reg, bits);
+  nic_unlock(hw);
+  return true;
+}
+inline bool clear_bits_prph_locked(HwAccess &hw, uint32_t reg, uint32_t bits) {
+  if (!nic_lock(hw)) return false;
+  clear_bits_prph(hw, reg, bits);
+  nic_unlock(hw);
+  return true;
+}
+inline bool set_bits_mask_prph_locked(HwAccess &hw, uint32_t reg, uint32_t bits, uint32_t mask) {
+  if (!nic_lock(hw)) return false;
+  set_bits_mask_prph(hw, reg, bits, mask);
+  nic_unlock(hw);
+  return true;
+}
+inline uint32_t read_prph_locked(HwAccess &hw, uint32_t reg) {
+  if (!nic_lock(hw)) return 0xFFFFFFFFu;
+  const uint32_t v = read_prph(hw, reg);
+  nic_unlock(hw);
+  return v;
+}
+
 // Write dwords into card SRAM through the HBUS target-memory window (WADDR
 // auto-increments). Caller must hold nic_lock. Mirrors itlwm iwm_write_mem;
 // passing data=nullptr writes zeros (used to clear the SCD context area).
@@ -284,16 +313,16 @@ inline bool apm_init(HwAccess &hw, BringUpLog &log, std::string &error) {
     write_prph(hw, APMG_CLK_EN_REG, APMG_CLK_VAL_DMA_CLK_RQT);
     nic_unlock(hw);
     sleep_us(20);
-    set_bits_prph(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
+    set_bits_prph_locked(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
     if (nic_lock(hw)) {
       write_prph(hw, APMG_RTC_INT_STT_REG, APMG_RTC_INT_STT_RFKILL);
       nic_unlock(hw);
     }
     // 7000 power source + early-power-off reset workaround.
-    set_bits_mask_prph(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_PWR_SRC_VMAIN,
-                       ~APMG_PS_CTRL_MSK_PWR_SRC);
-    set_bits_mask_prph(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS,
-                       ~APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS);
+    set_bits_mask_prph_locked(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_PWR_SRC_VMAIN,
+                              ~APMG_PS_CTRL_MSK_PWR_SRC);
+    set_bits_mask_prph_locked(hw, APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS,
+                              ~APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS);
     log.add("apm: DMA clock enabled, L1-Active disabled (7000-series)");
   } else {
     log.add("apm: WARNING nic_lock failed for DMA-clock step");
@@ -323,8 +352,27 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
     const uint32_t addr = dst_addr + static_cast<uint32_t>(offset);
     std::memcpy(scratch.va, data + offset, take);
 
-    if (addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END)
-      set_bits_prph(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE);
+    // Sections at 0x40000..0x57FFF (the AC 3168 has one; the 7265/3165 image
+    // has none) need LMPM_CHICK's extended-address bit while they are DMA'd.
+    // This is a PRPH write and must hold nic_lock, or it is dropped and the
+    // chunk lands in low IRAM, overwriting code (ALIVE 0xDEAD, error 0x1044).
+    const bool extended = addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END;
+    if (extended) {
+      if (!set_bits_prph_locked(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE)) {
+        error = "nic_lock failed setting LMPM_CHICK extended address space";
+        return false;
+      }
+      const uint32_t chick = read_prph_locked(hw, LMPM_CHICK);
+      if (offset == 0) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "fw: extended SRAM window on (LMPM_CHICK=0x%08X)", chick);
+        log.add(b);
+      }
+      if (chick == 0xFFFFFFFFu || (chick & LMPM_CHICK_EXTENDED_ADDR_SPACE) == 0) {
+        error = "LMPM_CHICK extended address bit did not stick";
+        return false;
+      }
+    }
 
     if (!nic_lock(hw)) { error = "nic_lock failed before fw chunk"; return false; }
     hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(FH_SRVC_CHNL),
@@ -359,8 +407,10 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
     log.add("fw: chunk dst=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", addr); return std::string(b); }() +
             " len=" + std::to_string(take) + " ok");
 
-    if (addr >= FW_MEM_EXTENDED_START && addr <= FW_MEM_EXTENDED_END)
-      clear_bits_prph(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE);
+    if (extended && !clear_bits_prph_locked(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE)) {
+      error = "nic_lock failed clearing LMPM_CHICK extended address space";
+      return false;
+    }
   }
   return true;
 }
@@ -758,7 +808,7 @@ inline bool post_alive(HwAccess &hw, uint32_t sched_base,
           " DMA channels enabled, SCD auto-retry set");
 
   // 6. 7000-series: enable L1-Active (clear the L1_ACT_DIS bit we set in apm).
-  clear_bits_prph(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
+  clear_bits_prph_locked(hw, APMG_PCIDEV_STT_REG, APMG_PCIDEV_STT_L1_ACT_DIS);
   log.add("post: L1-Active enabled (7000-series)");
 
   error.clear();
