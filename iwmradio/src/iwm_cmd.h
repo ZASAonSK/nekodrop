@@ -191,18 +191,28 @@ inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
   std::snprintf(b, sizeof(b), "rx-status closed=%u finished=%u",
                 rd16le(st + 0), rd16le(st + 4));
   s += b;
-  for (size_t i = 0; i < std::min<size_t>(rb_count, 8); ++i) {
+  for (size_t i = 0; i < std::min<size_t>(rb_count, 4); ++i) {
     const uint8_t *rb = rx_buffers.va + i * dma::kDmaPageBytes;
-    const uint32_t lnf = rd32le(rb);
-    const uint32_t flen = lnf & 0x3FFF;
-    std::snprintf(b, sizeof(b), " | RB%u lnf=%08X len=%u code=%02X/%02X idx=%u qid=%02X",
-                  unsigned(i), lnf, flen, rb[4], rb[5], rb[6], rb[7]);
-    s += b;
-    if (flen >= 8 && lnf != 0xFFFFFFFFu) {
-      s += " data=";
-      for (size_t k = 0; k < std::min<size_t>(16, flen); ++k) {
-        std::snprintf(b, sizeof(b), "%02X", rb[8 + k]); s += b;
+    size_t off = 0;
+    unsigned npkt = 0;
+    while (off + 8 <= dma::kDmaPageBytes && npkt < 6) {
+      const uint32_t lnf = rd32le(rb + off);
+      const uint32_t flen = lnf & 0x3FFF;
+      if (lnf == 0 || lnf == 0xFFFFFFFFu || flen < 4 ||
+          off + 4 + flen > dma::kDmaPageBytes) break;
+      std::snprintf(b, sizeof(b), " | RB%u.p%u off=%u lnf=%08X len=%u code=%02X/%02X idx=%u qid=%02X",
+                    unsigned(i), npkt, unsigned(off), lnf, flen,
+                    rb[off + 4], rb[off + 5], rb[off + 6], rb[off + 7]);
+      s += b;
+      if (flen >= 8) {
+        s += " data=";
+        for (size_t k = 0; k < std::min<size_t>(12, flen); ++k) {
+          std::snprintf(b, sizeof(b), "%02X", rb[off + 8 + k]); s += b;
+        }
       }
+      const size_t step = 4 + ((flen + 3) & ~size_t(3));
+      off += step;
+      ++npkt;
     }
   }
   return s;
