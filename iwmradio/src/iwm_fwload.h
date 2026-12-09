@@ -56,7 +56,13 @@ inline bool regs_ok() {
          FH_MEM_TB_MAX_LENGTH == 0x20000 &&
          HBUS_TARG_PRPH_WADDR == 0x444 && APMG_CLK_EN_REG == 0x3004 &&
          FH_TCSR_CHNL_TX_CONFIG_REG(9) == 0x1D00 + 9 * 0x20 &&
-         (FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM == 20);
+         (FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM == 20) &&
+         CSR_RESET_REG_FLAG_SW_RESET == 0x80 &&
+         CSR_INT_BIT_FH_RX == (1u << 31) && CSR_INT_BIT_SW_ERR == (1u << 25) &&
+         CSR_INT_BIT_HW_ERR == (1u << 29) &&
+         (CSR_INI_SET_MASK & CSR_INT_BIT_ALIVE) != 0 &&
+         (CSR_INI_SET_MASK & CSR_INT_BIT_FH_TX) != 0 &&
+         CSR_HW_IF_CONFIG_REG_BIT_NIC_READY == 0x00400000;
 }
 
 inline void sleep_us(unsigned us) {
@@ -107,6 +113,37 @@ struct Result {
   std::string error;
   BringUpLog log;
 };
+
+// iwm_set_hw_ready: assert NIC_READY in HW_IF_CONFIG, wait for the hardware to
+// acknowledge it, then tell the uCode the driver is alive via the mailbox.
+inline bool set_hw_ready(HwAccess &hw) {
+  using namespace regs;
+  hw.set_bits(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
+  bool ready = false;
+  for (unsigned i = 0; i < 5000; ++i) {
+    if (hw.read32(CSR_HW_IF_CONFIG_REG) & CSR_HW_IF_CONFIG_REG_BIT_NIC_READY) {
+      ready = true; break;
+    }
+    if ((i % 100) == 0) sleep_us(10);
+  }
+  if (ready) hw.set_bits(CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);
+  return ready;
+}
+
+// iwm_prepare_card_hw: the NIC_READY handshake, with itlwm's power-management
+// fallback (disable link power mgmt + WAKE_ME) if the first attempt times out.
+inline bool prepare_card_hw(HwAccess &hw, BringUpLog &log) {
+  using namespace regs;
+  if (set_hw_ready(hw)) { log.add("hw: NIC_READY ok (set_hw_ready)"); return true; }
+  hw.set_bits(CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
+  sleep_us(1000);
+  for (unsigned n = 0; n < 10; ++n) {
+    hw.set_bits(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE);
+    if (set_hw_ready(hw)) { log.add("hw: NIC_READY ok after PREPARE retry"); return true; }
+    sleep_us(25000);
+  }
+  return false;
+}
 
 // Minimal apm_init: everything reachable with CSR + PRPH MMIO (no DMA rings).
 inline bool apm_init(HwAccess &hw, BringUpLog &log, std::string &error) {
@@ -235,7 +272,18 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
   r.log.add("init: CSR_INT acked, master stopped");
   sleep_us(50);
 
-  // 2. apm_init -> MAC_CLOCK_READY.
+  // 2. iwm_start_hw: NIC_READY handshake, then a full SW reset before apm.
+  // The 3165 real-card dump started with HW_IF_CONFIG=0x00800000 (NIC_READY
+  // bit clear); itlwm's prepare_card_hw asserts it and waits before reset.
+  if (!prepare_card_hw(hw, r.log)) {
+    error = "prepare_card_hw: NIC_READY timeout";
+    r.stage = Result::Failed; return r;
+  }
+  hw.write32(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+  sleep_us(5000);
+  r.log.add("hw: CSR_RESET SW_RESET issued");
+
+  // 3. apm_init -> MAC_CLOCK_READY.
   if (!apm_init(hw, r.log, error)) { r.stage = Result::Failed; return r; }
   r.stage = Result::ApmDone;
 
@@ -273,7 +321,16 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
   if (!uploaded) { error = "no SEC_RT/SEC_INIT section uploaded"; r.stage = Result::Failed; return r; }
   r.stage = Result::FwLoaded;
 
-  // 5. Release reset: the ucode boots and drives MAC_CLOCK_READY/ALIVE.
+  // 5. iwm_enable_interrupts: after upload, switch from the fwload-only mask
+  // (CSR_INT_BIT_FH_TX) to the full INI_SET_MASK which includes ALIVE (bit 0).
+  // Without this the ALIVE cause stays masked and CSR_INT never shows it.
+  hw.write8(CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.write32(CSR_INT_MASK, CSR_INI_SET_MASK);
+  r.log.add("fw: interrupts enabled (CSR_INT_MASK=0x" +
+            [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", CSR_INI_SET_MASK); return std::string(b); }() + ")");
+
+  // 6. Release reset: the ucode boots and drives MAC_CLOCK_READY/ALIVE.
   hw.write32(CSR_RESET, 0);
   r.log.add("fw: CSR_RESET released (ucode start)");
   sleep_us(1000);

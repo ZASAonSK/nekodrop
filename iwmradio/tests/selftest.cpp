@@ -309,6 +309,16 @@ int main() {
     iwm::hw::MemoryHwAccess dead;
     check(!iwm::fwload::apm_init(dead, blog, ferr),
           "fwload: apm_init fails cleanly when clock never ready");
+    // Memory mirror echoes NIC_READY back, so set_hw_ready/prepare_card_hw
+    // must succeed and the mailbox OS_ALIVE bit must be set.
+    iwm::hw::MemoryHwAccess hwcard;
+    check(iwm::fwload::set_hw_ready(hwcard),
+          "fwload: set_hw_ready sees NIC_READY on memory mirror");
+    check((hwcard.read32(iwm::regs::CSR_MBOX_SET_REG) &
+           iwm::regs::CSR_MBOX_SET_REG_OS_ALIVE) != 0,
+          "fwload: set_hw_ready writes MBOX OS_ALIVE");
+    check(iwm::fwload::prepare_card_hw(hwcard, blog),
+          "fwload: prepare_card_hw succeeds on memory mirror");
   }
 
   // --- Next phase: firmware upload plan ---

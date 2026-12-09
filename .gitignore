@@ -13,4 +13,6 @@ __pycache__/
 
 # local CI artifact downloads (not source)
 iwm-scaffold.zip
+iwm-scaffold-*.zip
 iwm_extract/
+iwm_extract_*/

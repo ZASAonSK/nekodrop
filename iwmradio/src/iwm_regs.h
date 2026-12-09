@@ -40,19 +40,35 @@ constexpr uint32_t CSR_MBOX_SET_REG     = 0x088;   // driver -> uCode mailbox
 constexpr uint32_t CSR_LED_REG          = 0x094;
 constexpr uint32_t CSR_DRAM_INT_TBL_REG = 0x0A0;   // DRAM interrupt table (alive anchor)
 
-// CSR bit fields used by the bring-up handshake.
-constexpr uint32_t CSR_INT_BIT_ALIVE    = 1u << 0;  // uCode is alive
-constexpr uint32_t CSR_INT_BIT_FH_RX    = 1u << 3;
-constexpr uint32_t CSR_INT_BIT_FH_TX    = 1u << 27; // 7000-series (if_iwmreg.h); was wrongly 1<<7
-constexpr uint32_t CSR_INT_BIT_SW_ERR   = 1u << 11;
-constexpr uint32_t CSR_INT_BIT_HW_ERR   = 1u << 9;
+// CSR bit fields used by the bring-up handshake. Values are 7000-series
+// (if_iwmreg.h, commit 96ff71e); Stage 3-5 had several wrong shifts.
+constexpr uint32_t CSR_INT_BIT_ALIVE       = 1u << 0;  // uCode is alive
+constexpr uint32_t CSR_INT_BIT_WAKEUP      = 1u << 1;
+constexpr uint32_t CSR_INT_BIT_SW_RX       = 1u << 3;  // Rx, command responses
+constexpr uint32_t CSR_INT_BIT_RF_KILL     = 1u << 7;
+constexpr uint32_t CSR_INT_BIT_SW_ERR      = 1u << 25; // was wrongly 1<<11
+constexpr uint32_t CSR_INT_BIT_FH_TX       = 1u << 27; // was wrongly 1<<7
+constexpr uint32_t CSR_INT_BIT_RX_PERIODIC = 1u << 28;
+constexpr uint32_t CSR_INT_BIT_HW_ERR      = 1u << 29; // was wrongly 1<<9
+constexpr uint32_t CSR_INT_BIT_FH_RX       = 1u << 31; // was wrongly 1<<3
+// IWM_CSR_INI_SET_MASK: the full interrupt mask written by iwm_enable_interrupts
+// after firmware upload so the ALIVE (and other) causes are unmasked.
+constexpr uint32_t CSR_INI_SET_MASK =
+    CSR_INT_BIT_FH_RX | CSR_INT_BIT_HW_ERR | CSR_INT_BIT_FH_TX |
+    CSR_INT_BIT_SW_ERR | CSR_INT_BIT_RF_KILL | CSR_INT_BIT_SW_RX |
+    CSR_INT_BIT_WAKEUP | CSR_INT_BIT_ALIVE | CSR_INT_BIT_RX_PERIODIC;
 constexpr uint32_t CSR_MBOX_SET_REG_OS_ALIVE = 0x20; // driver tells uCode it is alive
+// prepare_card_hw / set_hw_ready
+constexpr uint32_t CSR_HW_IF_CONFIG_REG_BIT_NIC_READY = 0x00400000; // PCI_OWN_SEM
+constexpr uint32_t CSR_HW_IF_CONFIG_REG_PREPARE       = 0x08000000; // WAKE_ME
+constexpr uint32_t CSR_DBG_LINK_PWR_MGMT_REG          = 0x250;
+constexpr uint32_t CSR_RESET_LINK_PWR_MGMT_DISABLED    = 0x80000000;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY = 0x00000001;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_INIT_DONE       = 0x00000004;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ  = 0x00000008;
 constexpr uint32_t CSR_RESET_REG_FLAG_MASTER_DISABLED    = 0x00000004;
 constexpr uint32_t CSR_RESET_REG_FLAG_STOP_MASTER        = 0x00000040;
-constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET           = 0x00000800;
+constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET           = 0x00000080; // bit 7 (was wrongly 0x800)
 
 // apm_init / nic_config CSR registers (if_iwmreg.h, 7000-series).
 constexpr uint32_t CSR_GIO_CHICKEN_BITS = 0x100;
