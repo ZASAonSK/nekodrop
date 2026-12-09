@@ -259,6 +259,13 @@ class IwmRadioSession {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     if (_rx.buffers && _rx.buffers->va)
       std::memset(_rx.buffers->va, 0, _rx.buffers->bytes);
+    // From here on hand consumed RBs back to the hardware before every
+    // command, as iwm_notif_intr does. arm_rx left the write pointer where
+    // it was and nothing advanced it during bring-up, so a long command
+    // sequence (PHY DB + DQA queues + contexts) could run the 3168's ucode
+    // out of receive buffers mid-reply.
+    capture_rx_baseline();
+    _recycle_rx = true;
 
     // Runtime init sequence (iwl_mvm_up / iwm_init_hw): TX_ANT, PHY_DB,
     // PHY_CONFIG, BT_CONFIG.
@@ -372,6 +379,17 @@ class IwmRadioSession {
       L("variant " + std::to_string(n) + ": MAC type " +
         (_mac_type == 2 ? "LISTENER" : "BSS_STA"));
     }
+    if (_dqa) {
+      // iwm_init_hw (7000 family): tx backoff 0, then device power (CAM for
+      // monitor), both before any MAC context.
+      const uint8_t backoff[4] = {0, 0, 0, 0};
+      if (!send_checked(0x7E /* REPLY_THERMAL_MNG_BACKOFF */, backoff, sizeof(backoff),
+                        "THERMAL_BACKOFF", error)) return false;
+      uint8_t dpwr[cmd::kPowerTableBytes] = {};
+      cmd::build_power_table_cmd(dpwr);
+      if (!send_checked(cmd::kPowerTableCmd, dpwr, sizeof(dpwr),
+                        "POWER_TABLE device", error)) return false;
+    }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr, 1, false, _mac_type);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
@@ -456,7 +474,7 @@ class IwmRadioSession {
             ++delivered;
           }
         }
-        off += 4 + ((flen + 3) & ~size_t(3));
+        off += (4 + static_cast<size_t>(flen) + 0x3F) & ~size_t(0x3F); // FH_RSCSR_FRAME_ALIGN
       }
       // Recycle this RB (mirror iwm_rx_addbuf: clear it so the uCode may reuse).
       std::memset(const_cast<uint8_t *>(rb), 0, kDmaPageBytes);
@@ -602,6 +620,7 @@ class IwmRadioSession {
   bool send_checked(uint8_t code, const uint8_t *payload, size_t len,
                     const char *name, std::string &error,
                     bool want_resp = false, bool quiet = false) {
+    if (_recycle_rx) recycle_rx();
     const uint32_t status = _cmd->send(code, 0, payload, len, want_resp,
                                        *_rx.buffers, _rx.rb_count, error);
     // A fire-and-forget command gets no reply, so a ucode assert it causes
@@ -729,6 +748,19 @@ class IwmRadioSession {
     fwload::BringUpLog dl;
     fwload::dump_error_table(_access, _err_table, dl);
     for (const auto &line : dl.lines) L(line);
+    if (_rx.status && _rx.status->va) {
+      std::string s = "rx: closed_rb=" + std::to_string(rd16le(_rx.status->va) & 0x0FFF) +
+                      " cursor=" + std::to_string(_rb_cur) + " packets:";
+      unsigned n = 0;
+      for_each_rx_packet([&](uint8_t code, const uint8_t *, size_t len) {
+        if (n++ < 48) {
+          char b[24];
+          std::snprintf(b, sizeof(b), " %02X/%u", code, static_cast<unsigned>(len));
+          s += b;
+        }
+      });
+      L(s + " (total " + std::to_string(n) + ")");
+    }
   }
 
   void build_layout() {
@@ -770,6 +802,23 @@ class IwmRadioSession {
     const DmaSegment *s = seg(name);
     return s ? DmaBuf{s->va, s->pa, s->bytes} : DmaBuf{};
   }
+  // Clear every RB the ucode has closed since the last call and publish the
+  // new write pointer (itlwm: (closed - 1) rounded down to a multiple of 8).
+  void recycle_rx() {
+    if (!_rx.status || !_rx.buffers || !_rx.buffers->va) return;
+    const size_t mask = _rx.rb_count - 1;
+    const size_t closed = (rd16le(_rx.status->va) & 0x0FFF) & mask;
+    size_t guard = 0;
+    while (_rb_cur != closed && guard++ < _rx.rb_count) {
+      std::memset(_rx.buffers->va + _rb_cur * kDmaPageBytes, 0, kDmaPageBytes);
+      _rb_cur = (_rb_cur + 1) & mask;
+    }
+    if (guard) {
+      const uint32_t wptr = static_cast<uint32_t>(((closed == 0) ? mask : closed - 1) & ~size_t(7));
+      _access.write32(regs::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, wptr);
+    }
+  }
+
   void capture_rx_baseline() {
     // Start the read cursor at the uCode's current closed_rb_num so we only
     // process frames posted after monitor setup (ALIVE + its notifications
@@ -796,6 +845,7 @@ class IwmRadioSession {
   uint32_t _err_table = 0; // REGULAR ucode error_event_table_ptr
   bool _dqa = false; // DQA queue plan (AC 3168)
   uint32_t _mac_type = 2; // IWM_FW_MAC_TYPE_LISTENER
+  bool _recycle_rx = false; // REGULAR bring-up: return RBs before each command
   uint8_t _valid_tx = 0x3, _valid_rx = 0x3; // from PHY_SKU (1x1 on the AC 3168)
   std::map<uint32_t, std::vector<uint8_t>> _phy_db; // (type << 16 | group) -> data
   fwload::RxAliveRing _rx;

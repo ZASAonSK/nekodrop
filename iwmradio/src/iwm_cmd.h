@@ -283,8 +283,10 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
       out.status = payload_len >= 4 ? rd32le(payload) : 0;
       return true;
     }
-    // Advance to the next packet (4-byte aligned), like itlwm iwm_rx_pkt.
-    const size_t step = 4 + ((frame_len + 3) & ~size_t(3));
+    // Advance to the next packet: iwm_rx_pkt / iwl_pcie_rx_handle_rb round
+    // each packet up to FH_RSCSR_FRAME_ALIGN (0x40). A 4-byte step misread
+    // every packet after the first in a shared RB (missed replies).
+    const size_t step = (4 + static_cast<size_t>(frame_len) + 0x3F) & ~size_t(0x3F);
     if (step == 0) break;
     offset += step;
   }
@@ -534,7 +536,7 @@ inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
           std::snprintf(b, sizeof(b), "%02X", rb[off + 8 + k]); s += b;
         }
       }
-      const size_t step = 4 + ((flen + 3) & ~size_t(3));
+      const size_t step = (4 + static_cast<size_t>(flen) + 0x3F) & ~size_t(0x3F);
       off += step;
       ++npkt;
     }
