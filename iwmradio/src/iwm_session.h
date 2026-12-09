@@ -268,6 +268,19 @@ class IwmRadioSession {
         char x[32]; std::snprintf(x, sizeof(x), " code[%02X]=%u", c, counts[c]);
         s += x;
       }
+    // Dump raw bytes of the first few packets so an unexpected code can be
+    // identified (notification vs mis-parsed 802.11 data frame).
+    for (size_t rb = 0; rb < _rx.rb_count && rb < 8; ++rb) {
+      const uint8_t *p = _rx.buffers->va + rb * kDmaPageBytes;
+      const uint32_t lnf = rd32le(p);
+      const uint32_t flen = lnf & 0x3FFF;
+      if (lnf == 0 || lnf == 0xFFFFFFFFu || flen < 8 || flen > 128) continue;
+      char x[16]; std::snprintf(x, sizeof(x), " | RB%u(", unsigned(rb)); s += x;
+      for (size_t k = 0; k < std::min<size_t>(48, flen); ++k) {
+        std::snprintf(x, sizeof(x), "%02X", p[k]); s += x;
+      }
+      s += ")";
+    }
     return s;
   }
 
