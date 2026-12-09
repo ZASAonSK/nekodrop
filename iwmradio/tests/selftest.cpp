@@ -4,9 +4,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "iwm_device.h"
+#include "iwm_dma_pool.h"
+#include "iwm_probe.h"
 
 namespace {
 
@@ -156,6 +159,54 @@ int main() {
   check(iwm::dma::tx_config_value() ==
         (iwm::regs::FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE |
          iwm::regs::FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE), "TX config value");
+
+  // --- Phase 5: DMA ring layout planner (pure arithmetic, no AWE) ---
+  auto layout = iwm::dma::plan_ring_layout();
+  check(layout.segments.size() == 4, "ring layout has 4 segments");
+  // 32 KiB TX + 1 KiB RBD + 8 B status + 256*4 KiB RB = 1057 KiB of data,
+  // rounded to whole 4 KiB pages: 8 + 1 + 1 + 256 = 266 pages.
+  check(layout.total_pages() == 266, "ring layout page count (266)");
+  check(layout.describe().find("tx-ring") != std::string::npos,
+        "layout description names segments");
+  bool tx_is_contiguous = false;
+  for (const auto &s : layout.segments)
+    if (std::strcmp(s.name, "tx-ring") == 0 && s.pages == 8 && s.align_pages == 8)
+      tx_is_contiguous = true;
+  check(tx_is_contiguous, "TX ring requests an 8-page contiguous run");
+
+  // Arm plans are empty until the pool has mapped real physical addresses.
+  check(iwm::dma::arm_rx_from_layout(layout).writes.empty(),
+        "RX arm plan empty before mapping");
+  check(iwm::dma::arm_tx_from_layout(layout).writes.empty(),
+        "TX arm plan empty before mapping");
+  // Simulate a mapped layout with fake sub-4 GiB addresses and check the
+  // doorbell values carry the expected shifts.
+  for (auto &s : layout.segments) {
+    s.va = reinterpret_cast<uint8_t *>(0x1000);
+    if (std::strcmp(s.name, "tx-ring") == 0) s.pa = 0x40000000ull;
+    if (std::strcmp(s.name, "rx-rbd") == 0) s.pa = 0x40001000ull;
+    if (std::strcmp(s.name, "rx-status") == 0) s.pa = 0x40002000ull;
+  }
+  auto rx_arm = iwm::dma::arm_rx_from_layout(layout);
+  auto tx_arm = iwm::dma::arm_tx_from_layout(layout);
+  check(rx_arm.writes.size() == 4 && tx_arm.writes.size() == 2,
+        "mapped layout produces full arm plans");
+  check(tx_arm.writes[0].value == ((0x40000000ull >> 8) & 0x0FFFFFFFu),
+        "TX arm uses physical address of TX ring");
+
+  // --- Phase 5: calibration CSR dump over any HwAccess ---
+  iwm::hw::MemoryHwAccess probe_hw(iwm::regs::kDevice3165);
+  probe_hw.simulate_healthy_card();
+  auto dump = iwm::probe::dump_csr(probe_hw);
+  check(dump.size() == 16, "CSR dump covers calibration registers");
+  bool saw_hw_rev = false;
+  for (const auto &s : dump)
+    if (std::strcmp(s.name, "HW_REV") == 0 && s.offset == iwm::regs::CSR_HW_REV &&
+        s.value == 0x31)
+      saw_hw_rev = true;
+  check(saw_hw_rev, "CSR dump reads HW_REV at the corrected offset");
+  check(iwm::probe::format_dump(dump).find("HW_REV") != std::string::npos,
+        "CSR dump formats to readable text");
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;

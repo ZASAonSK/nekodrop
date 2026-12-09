@@ -35,7 +35,7 @@ nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行�
 | Intel Wi-Fi 6E AX211（Bz，Lunar Lake CNVi） | `A840`（子系统 `009x`） | linux-firmware `bz-b0-gf-a0-100` + PNVM，MLD | 同时联网与按需 | 🧪 实验性，v2.8.7 起支持（[#383](../../../issues/383)） |
 | **Intel Wi-Fi 7 BE201**（`bz`，CNVi） | `A840` | linux-firmware `bz-b0-fm-c0-100`（内嵌 PNVM），MLD | 同时联网（实验性）与按需 | 🧪 **已内置，实验性；在一台真机上与 iPhone、Mac 双向 AirDrop 可用**（发送约 2–4 MB/s，接收最高约 8 MB/s；MLD 路径还没有 A-MPDU；同时联网先连 Wi-Fi、再创建 AWDL 监听端，但重连需要重启固件（Wi-Fi 和 AirDrop 中断约 13–25 秒），连着 Wi-Fi 时 iPhone 给电脑传大文件会卡住；[BE200.md](BE200.md)）。BE211（WH 射频）与它同 ID，会被拒绝 |
 | 老款 Intel 9260（`2526`）/ 8–9 代 9560（`9DF0`/`A370`） | `2526` `9DF0` `A370` | `iwm` 旧式 FH DMA | — | ❌ 暂不支持（上游 `hal_iwm` 无 AWDL 支持） |
-| Intel Wireless-AC 3165（iwm 骨架，Phase 4） | `3165` | `iwm`（脚手架：固件解析 + CSR alive/ready + FH DMA 规划，均在内存镜像上） | — | 🚧 独立守护进程骨架、服务配置、固件容器解析、CSR 握手与 DMA 门铃计划均已就位并通过离线自检；档案仍为 `Active: false`，守护进程拒绝驱动真实网卡，真机收发未实测 |
+| Intel Wireless-AC 3165（iwm 骨架，Phase 5） | `3165` | `iwm`（脚手架：固件解析 + CSR alive/ready + FH DMA 规划 + RegProxy/AWE 适配器） | — | 🚧 守护进程骨架、服务配置、固件解析、CSR 握手、DMA 门铃计划、只读真机探测（`--hw-probe`）均就位并通过离线自检；档案仍为 `Active: false`，默认拒绝驱动网卡，真机收发时序未校准 |
 
 ---
 

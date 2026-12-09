@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "iwm_device.h"
+#include "iwm_dma_pool.h"
+#include "iwm_proxy.h"
+#include "iwm_probe.h"
 #include "pipe_server.h"
 #include "radio_link.h"
 
@@ -38,6 +41,7 @@ struct Options {
   std::string firmware_dir;
   bool scaffold = false;
   bool hw_skeleton = false;
+  bool hw_probe = false;
   bool verbose = false;
 };
 
@@ -61,6 +65,8 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.scaffold = true;
     } else if (std::strcmp(a, "--hw-skeleton") == 0) {
       o.hw_skeleton = true;
+    } else if (std::strcmp(a, "--hw-probe") == 0) {
+      o.hw_probe = true;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -70,6 +76,83 @@ bool parse_options(int argc, char **argv, Options &o) {
   return true;
 }
 
+// --hw-probe: one-shot, read-mostly diagnostic against a real card. Opens the
+// regproxy client, verifies the PCI id, dumps the calibration registers and
+// attempts the CSR alive/ready handshake. It never starts the radio pipe or
+// transmits. When the Lock Pages privilege is unavailable the register dump
+// still works; only the SRAM-backed alive response is skipped.
+int run_hw_probe() {
+  log_line("hw-probe: opening register proxy (driver must be bound to the card)");
+  RegProxy proxy;
+  std::string error;
+  if (!proxy.open(error)) {
+    log_line("hw-probe: regproxy open failed: " + error);
+    return 1;
+  }
+  log_line("hw-probe: card vendor=" + iwm::probe::hex32(proxy.vendor()) +
+           " device=" + iwm::probe::hex32(proxy.device()) +
+           " BAR0 bytes=" + std::to_string(proxy.bar_len()));
+
+  if (!iwm::regs::supported_device(proxy.device())) {
+    log_line("hw-probe: bound card is not a supported 7000-series (3165/3168/7265)");
+    return 1;
+  }
+
+  iwm::hw::ProxyHwAccess access(proxy);
+  if (!access.open(error)) {
+    log_line("hw-probe: HwAccess open failed: " + error);
+    return 1;
+  }
+
+  // The driver replays these on process exit so DMA is disabled if we die.
+  if (!access.arm_close_ops(error)) log_line("hw-probe: warning: " + error);
+
+  log_line("hw-probe: CSR register dump (calibration input):");
+  const auto samples = iwm::probe::dump_csr(access);
+  log_line(iwm::probe::format_dump(samples));
+
+  // Try to map a host-DRAM window for the alive response. Without it we report
+  // the CSR dump only; the card is still safe and untouched beyond reads.
+  iwm::dma::RingLayout layout = iwm::dma::plan_ring_layout();
+  iwm::dma::AweDmaPool pool;
+  const size_t need_pages = layout.total_pages();
+  if (!pool.init(need_pages, error)) {
+    log_line("hw-probe: DMA pool unavailable (" + error + ")");
+    log_line("hw-probe: skipping SRAM alive handshake; CSR dump above is complete");
+    return 0;
+  }
+  log_line("hw-probe: locked " + std::to_string(pool.pages_locked()) +
+           " pages, longest contiguous run=" + std::to_string(pool.longest_run()));
+  if (!pool.map(layout, error)) {
+    log_line("hw-probe: ring mapping failed: " + error);
+    return 1;
+  }
+  log_line("hw-probe: ring layout:\n" + layout.describe());
+
+  // The first mapped page backs the uCode status block; point the SRAM window
+  // at it. Real firmware reports its own offsets through the DRAM table, which
+  // will be calibrated from a captured log in the next phase.
+  const auto *status_seg = [&]() -> const iwm::dma::DmaSegment * {
+    for (const auto &s : layout.segments)
+      if (std::strcmp(s.name, "rx-status") == 0) return &s;
+    return nullptr;
+  }();
+  if (status_seg) {
+    access.set_sram_window(status_seg->va, iwm::dma::kDmaPageBytes);
+    const auto hs = iwm::hw::wait_alive_ready(access, proxy.device());
+    for (const auto &step : hs.steps) log_line("  " + step);
+    if (!hs.ok()) log_line("hw-probe: alive/ready not reached: " + hs.error);
+  }
+
+  // Arm the RX/TX doorbells from the real physical addresses and describe them
+  // (do not rely on the pool being the final owner of these pages).
+  const auto rx = iwm::dma::arm_rx_from_layout(layout);
+  const auto tx = iwm::dma::arm_tx_from_layout(layout);
+  log_line("hw-probe: RX arm (" + std::to_string(rx.writes.size()) +
+           " writes) / TX arm (" + std::to_string(tx.writes.size()) + " writes) planned");
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -77,12 +160,18 @@ int main(int argc, char **argv) {
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
                  "usage: %s <channel> [--width 20|40|80] [--country XX] "
-                 "[--firmware DIR] [--scaffold] [--hw-skeleton] [--verbose]\n"
+                 "[--firmware DIR] [--scaffold] [--hw-skeleton] [--hw-probe] [--verbose]\n"
                  "  --scaffold runs the pipe without hardware (tests only)\n"
-                 "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n",
+                 "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n"
+                 "  --hw-probe  one-shot read-only diagnostic on a real bound card\n",
                  argv[0]);
     return 2;
   }
+  if (opt.hw_probe && (opt.scaffold || opt.hw_skeleton)) {
+    std::fprintf(stderr, "--hw-probe cannot be combined with --scaffold/--hw-skeleton\n");
+    return 2;
+  }
+  if (opt.hw_probe) return run_hw_probe();
   SetConsoleCtrlHandler(on_console, TRUE);
 
   const auto stopping = [] { return g_stop.load(); };
