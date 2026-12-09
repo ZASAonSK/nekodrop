@@ -166,8 +166,8 @@ int main() {
   // --- Phase 5: DMA ring layout planner (pure arithmetic, no AWE) ---
   auto layout = iwm::dma::plan_ring_layout();
   check(layout.segments.size() == 4, "ring layout has 4 segments");
-  // 32 KiB TX + 512 B RBD + 8 B status + 128*4 KiB RB (reduced for the 3165's
-  // scarce sub-4 GiB memory) = rounded to whole 4 KiB pages: 8 + 1 + 1 + 128.
+  // 32 KiB TX + 256 B RBD + 8 B status + 64*4 KiB RB (reduced for the 3165's
+  // scarce sub-4 GiB memory) = rounded to whole 4 KiB pages: 8 + 1 + 1 + 64.
   check(layout.total_pages() == 8 + 1 + 1 + iwm::regs::RX_QUEUE_SIZE,
         "ring layout page count");
   check(layout.describe().find("tx-ring") != std::string::npos,

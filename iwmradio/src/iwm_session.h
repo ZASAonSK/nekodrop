@@ -450,7 +450,7 @@ class IwmRadioSession {
   // are scarce on the 3165 (~200-550), so reuse a small ring of physical pages
   // instead of reserving 256 pages per queue. The firmware command index / TFD
   // index still use the full 0..255 sequence; only the physical page is reused.
-  static constexpr size_t kSlotPages = 16;
+  static constexpr size_t kSlotPages = 8;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
   static const uint8_t kDefaultAddr[6];

@@ -112,7 +112,7 @@ struct RingGeometry {
 // ---- FH configuration values (what a real port writes through HwAccess) ----
 
 // RCSR_CHNL0_CONFIG_REG: DMA enable(10) + IRQ to host + RB size 4K +
-// RBD count as log2 in bits 20..23 (128 RBDs => 7) + RX timeout. Keep the
+// RBD count as log2 in bits 20..23 (64 RBDs => 6) + RX timeout. Keep the
 // RBDCB encoding in sync with RX_QUEUE_SIZE (see iwm_regs.h).
 inline uint32_t rx_config_value() {
   return regs::FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL |

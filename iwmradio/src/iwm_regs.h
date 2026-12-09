@@ -206,13 +206,13 @@ constexpr unsigned CMD_QUEUE        = 9;
 constexpr unsigned AUX_QUEUE        = 15;
 constexpr unsigned OFFCHANNEL_QUEUE = 8;
 constexpr unsigned MAX_QUEUES       = 31;
-// The 3165 has very little sub-4 GiB lockable physical memory (~200-550 pages
-// on the target machine). 256 receive buffers would need 256 pages alone,
-// which exceeds the whole pool. 128 RBDs (512 KiB of 4 KiB buffers) is a legal
-// RBDCB size (log2 = 7) and ample for a monitor/protocol-injection client.
-constexpr unsigned RX_QUEUE_SIZE    = 128;
-constexpr unsigned RX_QUEUE_MASK    = 127;
-constexpr unsigned RX_QUEUE_SIZE_LOG = 7;
+// The 3165 has very little sub-4 GiB lockable physical memory (~170-220 pages
+// on the target machine after grow). 256 receive buffers would need 256 pages
+// alone, which exceeds the whole pool. 64 RBDs (256 KiB of 4 KiB buffers) is a
+// legal RBDCB size (log2 = 6) and ample for a monitor/injection client.
+constexpr unsigned RX_QUEUE_SIZE    = 64;
+constexpr unsigned RX_QUEUE_MASK    = 63;
+constexpr unsigned RX_QUEUE_SIZE_LOG = 6;
 
 // TFD (transmit frame descriptor) geometry.
 constexpr unsigned NUM_OF_TBS           = 20;
