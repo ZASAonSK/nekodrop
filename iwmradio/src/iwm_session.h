@@ -21,7 +21,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -333,7 +335,7 @@ class IwmRadioSession {
       uint8_t phy[cmd::kPhyContextBytes] = {};
       cmd::build_phy_context_cmd(phy, channel, _valid_tx, _valid_rx, id);
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
-                        "PHY_CONTEXT", error)) return false;
+                        "PHY_CONTEXT", error, _dqa)) return false;
     }
     // LAR firmware (AC 3168, API 29) keeps the radio off every channel until
     // it has a regulatory domain; the 3165's 7265-17 ucode has no LAR. Like
@@ -354,10 +356,26 @@ class IwmRadioSession {
       // The reply (channel list) is not needed; give the ucode time to apply it.
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    // AC 3168 diagnosis: BINDING asserts BAD_COMMAND after a LISTENER MAC.
+    // Alternate the MAC type between bring-up attempts (the service retries
+    // a failed radio several times) so one AirDrop toggle tests both the
+    // monitor LISTENER MAC and a BSS_STA MAC (the path OpenBSD runs on this
+    // card), with the monitor filters either way.
+    _mac_type = 2;
+    if (_dqa) {
+      const char *pd = std::getenv("ProgramData");
+      const std::string path = std::string(pd ? pd : "C:\ProgramData") + "\nekodrop\iwm-variant.txt";
+      unsigned n = 0;
+      { std::ifstream in(path); in >> n; }
+      { std::ofstream out(path, std::ios::trunc); out << (n + 1); }
+      _mac_type = (n & 1) ? 5 : 2;
+      L("variant " + std::to_string(n) + ": MAC type " +
+        (_mac_type == 2 ? "LISTENER" : "BSS_STA"));
+    }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
-    cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr);
+    cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr, 1, false, _mac_type);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
-                      "MAC_CONTEXT ADD", error)) return false;
+                      "MAC_CONTEXT ADD", error, _dqa)) return false;
     std::vector<uint8_t> bind(cmd::kBindingCmdBytes, 0);
     cmd::build_binding_cmd(bind.data());
     if (!send_checked(cmd::kBindingContextCmd, bind.data(), bind.size(),
@@ -373,7 +391,7 @@ class IwmRadioSession {
     // iwm_run() follow-up for monitor: MAC MODIFY, SF full-on, multicast,
     // device power. Beacon filtering/quotas are irrelevant to a pure listener.
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr,
-                               2 /* MODIFY */, true);
+                               2 /* MODIFY */, true, _mac_type);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
                       "MAC_CONTEXT MODIFY", error)) return false;
     cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true);
@@ -777,6 +795,7 @@ class IwmRadioSession {
   uint64_t _kw_pa = 0; // FH keep-warm page (FH_KW_MEM_ADDR_REG)
   uint32_t _err_table = 0; // REGULAR ucode error_event_table_ptr
   bool _dqa = false; // DQA queue plan (AC 3168)
+  uint32_t _mac_type = 2; // IWM_FW_MAC_TYPE_LISTENER
   uint8_t _valid_tx = 0x3, _valid_rx = 0x3; // from PHY_SKU (1x1 on the AC 3168)
   std::map<uint32_t, std::vector<uint8_t>> _phy_db; // (type << 16 | group) -> data
   fwload::RxAliveRing _rx;

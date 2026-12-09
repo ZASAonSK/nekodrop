@@ -343,14 +343,14 @@ inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel
 constexpr size_t kMacContextBytes = 144;
 inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
                                   const uint8_t addr[6], uint32_t action = 1,
-                                  bool associated = false) {
+                                  bool associated = false, uint32_t mac_type = 2) {
   std::memset(out, 0, kMacContextBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
   w32(0, 0);      // id_and_color = MAC(0,0)
   w32(4, action); // ADD/MODIFY/REMOVE
-  w32(8, 2);      // mac_type = IWM_FW_MAC_TYPE_LISTENER
+  w32(8, mac_type); // IWM_FW_MAC_TYPE_LISTENER (2) by default; BSS_STA = 5
   w32(12, 0);     // tsf_id = TSF_A
   if (addr) std::memcpy(out + 16, addr, 6);   // node_addr @16, reserved @22
   std::memset(out + 24, 0xFF, 6);             // bssid @24 = broadcast, reserved @30
