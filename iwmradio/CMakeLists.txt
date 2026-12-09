@@ -23,7 +23,9 @@ target_compile_options(nekodrop-radio-iwm PRIVATE ${IWM_OPTS})
 target_link_libraries(nekodrop-radio-iwm PRIVATE setupapi winmm advapi32 bcrypt)
 
 add_executable(iwm_selftest tests/selftest.cpp)
-target_include_directories(iwm_selftest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../iwxradio/src")
+target_include_directories(iwm_selftest PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../iwxradio/src")
 target_compile_definitions(iwm_selftest PRIVATE ${IWM_DEFS})
 target_compile_options(iwm_selftest PRIVATE ${IWM_OPTS})
 target_link_libraries(iwm_selftest PRIVATE bcrypt)
