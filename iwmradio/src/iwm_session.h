@@ -231,7 +231,7 @@ class IwmRadioSession {
     // PHY contexts (3 on 7000-series), listener MAC, binding, monitor station.
     for (uint8_t id = 0; id < 3; ++id) {
       uint8_t phy[cmd::kPhyContextBytes] = {};
-      cmd::build_phy_context_cmd(phy.data(), channel, 0x3, 0x3, id);
+      cmd::build_phy_context_cmd(phy, channel, 0x3, 0x3, id);
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
                         "PHY_CONTEXT", error)) return false;
     }
