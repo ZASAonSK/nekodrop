@@ -495,8 +495,9 @@ int main() {
     std::vector<uint8_t> rb(4096, 0);
     // packet 1: unrelated (code=0xc0)
     rb[0] = 8; rb[4] = 0xc0; rb[5] = 0; rb[6] = 0; rb[7] = 0;
-    // packet 2 at offset 12: frame_len=8, code=0x1c(REPLY_TX), idx=3, qid=9, status=0
-    uint8_t *p2 = rb.data() + 12;
+    // packet 2 at the next FH_RSCSR_FRAME_ALIGN (0x40) boundary: frame_len=8,
+    // code=0x1c(REPLY_TX), idx=3, qid=9, status=0
+    uint8_t *p2 = rb.data() + 0x40;
     p2[0] = 8;                       // len_n_flags low byte
     p2[4] = 0x1c; p2[5] = 0; p2[6] = 3; p2[7] = 9;
     p2[8] = 0; p2[9] = 0; p2[10] = 0; p2[11] = 0; // status 0
