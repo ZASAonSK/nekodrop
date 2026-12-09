@@ -89,30 +89,47 @@ class IwmRadioSession {
       L("session: HwAccess setup failed: " + error); return false;
     }
 
-    // Lock a large scan batch and grow until we have contiguous runs for the
-    // scratch/TFD-ring/SCD buffers (same policy as the verified one-shot path).
+    // Lock a large scan batch and grow until the WHOLE layout fits, using the
+    // exact policy of the verified one-shot probe path. The old condition
+    // `runs_of(8) < 3` was already satisfied on the 3165 (3 runs of 18 pages)
+    // so it never grew past the 208 sub-4 GiB pages from init(); a 256-page
+    // rx-buffers segment alone could not fit. `fits()` runs the same best-fit
+    // allocator as map() and is the only correct stop condition.
     constexpr size_t kScanPages = 262144;   // 1 GiB per grow step
     constexpr size_t kMinGrowPages = 16384; // 64 MiB minimum useful step
+    constexpr size_t kLastGrowPages = 1024; // 4 MiB final partial step
+    constexpr int kGrowRounds = 12;
     if (!_pool.init(kScanPages, 1, error)) {
       L("session: AWE pool failed: " + error); return false;
     }
-    // Need three physically-contiguous runs: sched(5 pages), cmd-ring(8)
-    // and tx-ring(8) are indexed by hardware base+offset. fw-scratch is now
-    // only 1 page (each firmware chunk is <=4095 B and reuses its base).
-    for (int round = 0; round < 12 && _pool.runs_of(8) < 3; ++round) {
+    build_layout(); // needed by fits() before the grow loop
+    bool took_last = false;
+    for (int round = 0; round < kGrowRounds && !_pool.fits(_layout, error); ++round) {
       const uint64_t locked = uint64_t(_pool.pages_locked()) * kDmaPageBytes;
       const uint64_t avail = AweDmaPool::available_bytes();
       const uint64_t reserve = std::max<uint64_t>(1024ULL << 20, (locked + avail) / 4);
       const uint64_t headroom = avail > reserve ? avail - reserve : 0;
       const size_t step = static_cast<size_t>(
           std::min<uint64_t>(kScanPages, headroom / kDmaPageBytes));
-      if (step < kMinGrowPages) break;
-      if (!_pool.grow(step, error)) { L("session: DMA grow: " + error); break; }
+      if (step < kMinGrowPages) {
+        if (step >= kLastGrowPages && !took_last) {
+          took_last = true;
+          if (!_pool.grow(step, error)) { L("session: DMA grow: " + error); break; }
+        } else {
+          L("session: DMA: not locking more; Windows has " +
+            std::to_string(avail >> 20) + " MiB free");
+          break;
+        }
+      } else if (!_pool.grow(step, error)) {
+        L("session: DMA grow: " + error); break;
+      }
     }
+    std::string fit_error;
+    const bool fit_ok = _pool.fits(_layout, fit_error);
     L("session: DMA " + std::to_string(_pool.pages_locked()) + " pages, longest run " +
-      std::to_string(_pool.longest_run()) + ", 8-page runs " + std::to_string(_pool.runs_of(8)));
+      std::to_string(_pool.longest_run()) + ", 8-page runs " + std::to_string(_pool.runs_of(8)) +
+      ", layout " + (fit_ok ? "fits" : "NOT fit: " + fit_error));
 
-    build_layout();
     if (!_pool.map(_layout, error)) { L("session: AWE map failed: " + error); return false; }
 
     _scratch = seg_buf("fw-scratch");
@@ -346,13 +363,17 @@ class IwmRadioSession {
         !ring_seg->mapped() || !slot_seg->mapped() || !scratch_seg->mapped())
       return false;
     const uint8_t idx = static_cast<uint8_t>(_tx_cur);
-    uint8_t *slot_va = slot_seg->va + size_t(idx) * kDmaPageBytes;
-    const uint64_t slot_pa = idx < slot_seg->phys_pages.size()
-                                 ? slot_seg->phys_pages[idx]
-                                 : slot_seg->pa + size_t(idx) * kDmaPageBytes;
-    const uint64_t scratch_pa = idx < scratch_seg->phys_pages.size()
-                                    ? scratch_seg->phys_pages[idx]
-                                    : scratch_seg->pa + size_t(idx) * kDmaPageBytes;
+    // TX inject is serial; reuse a small ring of physical pages while the
+    // firmware command index / TFD slot keep the full 0..255 sequence.
+    const size_t nslots = std::max<size_t>(1, slot_seg->bytes / kDmaPageBytes);
+    const size_t slot_i = size_t(idx) % nslots;
+    uint8_t *slot_va = slot_seg->va + slot_i * kDmaPageBytes;
+    const uint64_t slot_pa = slot_i < slot_seg->phys_pages.size()
+                                 ? slot_seg->phys_pages[slot_i]
+                                 : slot_seg->pa + slot_i * kDmaPageBytes;
+    const uint64_t scratch_pa = slot_i < scratch_seg->phys_pages.size()
+                                    ? scratch_seg->phys_pages[slot_i]
+                                    : scratch_seg->pa + slot_i * kDmaPageBytes;
     cmd::PreparedCmd pc;
     std::string error;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
@@ -424,6 +445,12 @@ class IwmRadioSession {
 
  private:
   static constexpr size_t kBcTableBytes = 31 * 640;
+  // Commands and TX inject are strictly serial (each send waits for its reply
+  // before the next), so only one slot is live at a time. AWE pages below 4 GiB
+  // are scarce on the 3165 (~200-550), so reuse a small ring of physical pages
+  // instead of reserving 256 pages per queue. The firmware command index / TFD
+  // index still use the full 0..255 sequence; only the physical page is reused.
+  static constexpr size_t kSlotPages = 16;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
   static const uint8_t kDefaultAddr[6];
@@ -466,17 +493,17 @@ class IwmRadioSession {
     const size_t ring_pages = dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes);
     _layout.segments.push_back({"cmd-ring", cmd::kCmdQueueEntries * kTfdBytes,
                                 ring_pages, ring_pages});
-    _layout.segments.push_back({"cmd-slots", cmd::kCmdQueueEntries * kDmaPageBytes,
-                                cmd::kCmdQueueEntries, 1});
-    // Monitor injection queue 15: TFD ring (contiguous), one command page per
-    // in-flight frame, and a per-slot firmware scratch page.
+    _layout.segments.push_back({"cmd-slots", kSlotPages * kDmaPageBytes,
+                                kSlotPages, 1});
+    // Monitor injection queue 15: TFD ring (contiguous), plus small reusable
+    // command/scratch page rings (see kSlotPages).
     _layout.segments.push_back({"tx-ring", cmd::kCmdQueueEntries * kTfdBytes,
                                 dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes),
                                 dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes)});
-    _layout.segments.push_back({"tx-slots", cmd::kCmdQueueEntries * kDmaPageBytes,
-                                cmd::kCmdQueueEntries, 1});
-    _layout.segments.push_back({"tx-scratch", cmd::kCmdQueueEntries * kDmaPageBytes,
-                                cmd::kCmdQueueEntries, 1});
+    _layout.segments.push_back({"tx-slots", kSlotPages * kDmaPageBytes,
+                                kSlotPages, 1});
+    _layout.segments.push_back({"tx-scratch", kSlotPages * kDmaPageBytes,
+                                kSlotPages, 1});
   }
 
   const DmaSegment *seg(const char *name) const {

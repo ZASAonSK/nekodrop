@@ -589,12 +589,19 @@ class CommandChannel {
                 std::string &error) {
     using namespace fwload;
     const uint8_t idx = static_cast<uint8_t>(_cur & 0xFF);
-    uint8_t *slot_va = _slots.va + size_t(idx) * dma::kDmaPageBytes;
+    // Commands are serial (this method waits for the reply), so a small ring
+    // of physical pages is enough. The firmware command index and TFD slot
+    // still use the full `idx`; only the command DATA page wraps. Derive the
+    // ring size from the mapped segment so it works for 256-page and reused
+    // small-page layouts alike.
+    const size_t nslots = std::max<size_t>(1, _slots.size / dma::kDmaPageBytes);
+    const size_t slot_i = size_t(idx) % nslots;
+    uint8_t *slot_va = _slots.va + slot_i * dma::kDmaPageBytes;
     // AWE view pages are VA-contiguous but physically scattered; use the real
     // physical frame for this slot so the uCode reads the command we wrote.
-    const uint64_t slot_pa = (_slot_phys && idx < _slot_phys->size())
-                                 ? (*_slot_phys)[idx]
-                                 : _slots.pa + size_t(idx) * dma::kDmaPageBytes;
+    const uint64_t slot_pa = (_slot_phys && slot_i < _slot_phys->size())
+                                 ? (*_slot_phys)[slot_i]
+                                 : _slots.pa + slot_i * dma::kDmaPageBytes;
 
     PreparedCmd pc;
     if (!prepare_command(slot_va, dma::kDmaPageBytes, _ring.va, _ring.size,
