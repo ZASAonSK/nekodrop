@@ -460,15 +460,19 @@ int main() {
           "cmd: command slot has header then payload");
     check(pc.doorbell == ((9u << 8) | 0u) && pc.total_bytes == 8,
           "cmd: doorbell = (qid<<8)|idx, total = hdr+payload");
-    // A large payload (>12 bytes total) must use 2 TFDs.
+    // A large payload stays in a single TB (itlwm puts the whole command in
+    // TB0 with length << 4). Verify num_tbs=1 and the encoded length.
     std::vector<uint8_t> big(64, 0xAB);
     check(iwm::cmd::prepare_command(slot.data(), slot.size(), tfd_ring.data(),
                                     tfd_ring.size(), 4, 1, 0x6a, 0,
                                     big.data(), big.size(), 0x12345000,
                                     pc, cerr) && pc.total_bytes == 4 + 64,
-          "cmd: large payload splits into 2 TFDs");
-    check(tfd_ring[iwm::dma::kTfdBytes + 3] == 2,
-          "cmd: num_tbs=2 for split command");
+          "cmd: large command stays in one TB");
+    check(tfd_ring[iwm::dma::kTfdBytes + 3] == 1,
+          "cmd: num_tbs=1 for command");
+    // hi_n_len = total << 4; low byte at TFD+4, next at TFD+5.
+    check(tfd_ring[iwm::dma::kTfdBytes + 5] == ((4 + 64) << 4) >> 8,
+          "cmd: TB0 length encoded as (hdr+payload)<<4");
   }
   // Response matching from a synthetic RX buffer holding two packets; the
   // second one echoes qid=9, idx=3 and carries status=0.

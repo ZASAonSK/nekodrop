@@ -45,6 +45,15 @@ constexpr size_t kCmdHeaderBytes = 4;
 constexpr size_t kMaxPayload = 4096 - 4 - kCmdHeaderBytes; // itlwm IWM_MAX_CMD_PAYLOAD_SIZE
 constexpr unsigned kCmdQueue = 9;                          // IWM_CMD_QUEUE (non-DQA)
 constexpr size_t kCmdQueueEntries = 256;                   // command queue TFD slots
+// TX scheduler byte-count table (struct iwm_agn_scd_bc_tbl): 256 + 64 u16 per
+// queue. SCD_DRAM_BASE_ADDR points here; the uCode will NOT process a TFD
+// whose tfd_offset[cur] is zero. iwm_update_sched() writes this before kicking.
+constexpr size_t kTfdQueueSizeMax = 256;
+constexpr size_t kTfdQueueBcDup = 64;
+constexpr size_t kBcEntriesPerQueue = kTfdQueueSizeMax + kTfdQueueBcDup; // 320
+constexpr size_t kBcTableStride = kBcEntriesPerQueue * 2;                // 640 B
+constexpr size_t kMaxQueues = 31;
+constexpr size_t kBcTableBytes = kMaxQueues * kBcTableStride;            // ~19.8 KiB
 
 // Encode a narrow command header into 4 little-endian bytes.
 inline void encode_header(const CmdHeader &h, uint8_t out[kCmdHeaderBytes]) {
@@ -89,21 +98,13 @@ inline bool prepare_command(uint8_t *cmd_va, size_t cmd_cap,
   encode_header(h, cmd_va);
   if (payload_len) std::memcpy(cmd_va + kCmdHeaderBytes, payload, payload_len);
 
+  // itlwm iwm_send_cmd: one TB holds the whole command (header + payload),
+  // with hi_n_len = hi_addr_bits | ((hdrlen + paylen) << 4).
   dma::Tfd tfd;
   tfd.num_tbs = 1;
   const size_t total = kCmdHeaderBytes + payload_len;
-  // Split when the whole command does not fit in the first TB's inline budget.
-  constexpr size_t kFirstTb = 12; // iwm_tfd first TB inline capacity
-  if (total > kFirstTb) {
-    tfd.tbs.push_back({static_cast<uint32_t>(cmd_pa & 0xFFFFFFFFu),
-                       dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(kCmdHeaderBytes))});
-    tfd.tbs.push_back({static_cast<uint32_t>((cmd_pa + kCmdHeaderBytes) & 0xFFFFFFFFu),
-                       dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(payload_len))});
-    tfd.num_tbs = 2;
-  } else {
-    tfd.tbs.push_back({static_cast<uint32_t>(cmd_pa & 0xFFFFFFFFu),
-                       dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(total))});
-  }
+  tfd.tbs.push_back({static_cast<uint32_t>(cmd_pa & 0xFFFFFFFFu),
+                     dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(total))});
   tfd.encode(tfd_va + tfd_index * dma::kTfdBytes, dma::kTfdBytes);
 
   out.slot_index = slot_index;
@@ -213,14 +214,32 @@ inline std::string dump_rx(const dma::DmaSegment &rx_buffers, size_t rb_count,
 class CommandChannel {
  public:
   CommandChannel(HwAccess &hw, const dma::DmaBuf &cmd_ring,
-                 const dma::DmaBuf &cmd_slots)
-      : _hw(hw), _ring(cmd_ring), _slots(cmd_slots) {}
+                 const dma::DmaBuf &cmd_slots, const dma::DmaBuf &sched)
+      : _hw(hw), _ring(cmd_ring), _slots(cmd_slots), _sched(sched) {}
 
   // Program the command queue's TFD ring base. Called after apm_init, before
   // firmware upload (itlwm iwm_nic_tx_init runs inside iwm_nic_init there).
   void program_base() {
     _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
+  }
+
+  // itlwm iwm_update_sched: write the byte-count table entry for this TFD so
+  // the SCD knows the slot holds a command. Without this the uCode sees a
+  // zero byte count and never processes the doorbell (the exact failure the
+  // real 3165 showed). bc_ent = howmany(len + CRC(4) + delim(4), 4) | sta<<12.
+  void update_sched(unsigned cur, size_t hdr_plus_payload) {
+    if (!_sched.va || _sched.size < (kCmdQueue + 1) * kBcTableStride) return;
+    const size_t len = (hdr_plus_payload + 4 + 4 + 3) & ~size_t(3);
+    const uint16_t bc_ent = static_cast<uint16_t>(len & 0x0FFF); // sta_id = 0
+    uint8_t *tbl = _sched.va + kCmdQueue * kBcTableStride;
+    for (unsigned dup = 0; dup < 2; ++dup) {
+      const size_t slot = dup ? kTfdQueueSizeMax + (cur % kTfdQueueBcDup)
+                              : (cur % kTfdQueueSizeMax);
+      const size_t off = slot * 2;
+      tbl[off] = static_cast<uint8_t>(bc_ent & 0xFF);
+      tbl[off + 1] = static_cast<uint8_t>(bc_ent >> 8);
+    }
   }
 
   // Send a narrow command and optionally wait for its generic reply.
@@ -240,13 +259,17 @@ class CommandChannel {
                          slot_pa, pc, error)) {
       return 0xFFFFFFFFu;
     }
+    update_sched(idx, pc.total_bytes);
 
+    const unsigned next = (_cur + 1) % kCmdQueueEntries;
     if (!nic_lock(_hw)) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
     _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
-    _hw.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
+    // itlwm writes (qid<<8)|cur_after_increment.
+    _hw.write32(regs::HBUS_TARG_WRPTR,
+                static_cast<uint32_t>((kCmdQueue << 8) | next));
     nic_unlock(_hw);
-    _cur = (_cur + 1) % kCmdQueueEntries;
+    _cur = next;
 
     if (!want_resp) return 0;
     // Poll the RX buffers for a reply echoing (qid=9, idx).
@@ -270,6 +293,7 @@ class CommandChannel {
   HwAccess &_hw;
   dma::DmaBuf _ring;
   dma::DmaBuf _slots;
+  dma::DmaBuf _sched;
   unsigned _cur = 0;
 };
 

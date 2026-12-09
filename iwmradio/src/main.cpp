@@ -183,8 +183,12 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
   layout.segments.push_back({"rx-status", iwm::dma::kDmaPageBytes, 1, 1});
   layout.segments.push_back({"rx-buffers", kRxRb * iwm::dma::kRxBufferBytes,
                              kRxRb, 1});
-  // 1 KiB-aligned host-DMA buffer for the SCD ring base used by post_alive.
-  layout.segments.push_back({"sched", iwm::dma::kDmaPageBytes, 1, 1});
+  // 1 KiB-aligned host-DMA buffer for the SCD ring base (post_alive) AND the
+  // byte-count table (iwm_update_sched). Needs room for command queue 9's
+  // bc table at offset 9*640; 8 pages is ample and keeps 1 KiB alignment.
+  const size_t sched_pages = iwm::dma::detail::pages_for(iwm::cmd::kBcTableBytes);
+  layout.segments.push_back({"sched", sched_pages * iwm::dma::kDmaPageBytes,
+                             sched_pages, 1});
   // Host-command channel (--cmd-test): command queue 9 TFD ring
   // (256 x 128 B = 32 KiB, needs a contiguous run) plus one 4 KiB page per
   // command slot (independent pages, no contiguity needed). A 4 KiB page is
@@ -265,11 +269,14 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
       log_line("cmd-test: command DMA regions not mapped");
       return 1;
     }
+    const iwm::dma::DmaSegment *sched_seg2 = find_seg("sched");
     const iwm::dma::DmaBuf cmd_ring{cmd_ring_seg->va, cmd_ring_seg->pa,
                                     cmd_ring_seg->bytes};
     const iwm::dma::DmaBuf cmd_slots{cmd_slots_seg->va, cmd_slots_seg->pa,
                                      cmd_slots_seg->bytes};
-    iwm::cmd::CommandChannel channel(access, cmd_ring, cmd_slots);
+    const iwm::dma::DmaBuf sched_buf2{sched_seg2->va, sched_seg2->pa,
+                                      sched_seg2->bytes};
+    iwm::cmd::CommandChannel channel(access, cmd_ring, cmd_slots, sched_buf2);
     channel.program_base();
     log_line("cmd-test: command queue 9 programmed, sending TX_ANT_CONFIGURATION");
 
