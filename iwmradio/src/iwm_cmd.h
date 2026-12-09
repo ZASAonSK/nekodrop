@@ -119,7 +119,7 @@ inline bool prepare_command(uint8_t *cmd_va, size_t cmd_cap,
   if (!cmd_va || cmd_cap < kCmdHeaderBytes + payload_len) { error = "command buffer too small"; return false; }
   if (!tfd_va || (tfd_index + 1) * dma::kTfdBytes > tfd_cap) { error = "TFD ring too small"; return false; }
 
-  CmdHeader h{code, flags, slot_index, static_cast<uint8_t>(kCmdQueue)};
+  CmdHeader h{code, flags, slot_index, static_cast<uint8_t>(regs::g_cmd_queue)};
   encode_header(h, cmd_va);
   if (payload_len) std::memcpy(cmd_va + kCmdHeaderBytes, payload, payload_len);
 
@@ -135,7 +135,7 @@ inline bool prepare_command(uint8_t *cmd_va, size_t cmd_cap,
   out.slot_index = slot_index;
   out.tfd_index = tfd_index;
   out.total_bytes = total;
-  out.doorbell = static_cast<uint32_t>((kCmdQueue << 8) | (tfd_index & 0xFF));
+  out.doorbell = static_cast<uint32_t>((regs::g_cmd_queue << 8) | (tfd_index & 0xFF));
   return true;
 }
 
@@ -163,7 +163,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
     error = "TX TFD ring too small"; return false;
   }
   std::memset(slot_va, 0, slot_cap);
-  CmdHeader h{0x1c, 0, slot_index, kTxQueue};
+  CmdHeader h{0x1c, 0, slot_index, static_cast<uint8_t>(regs::g_tx_queue)};
   encode_header(h, slot_va);
   uint8_t *tx = slot_va + kCmdHeaderBytes;
   auto w16 = [&](size_t off, uint16_t v) {
@@ -198,7 +198,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   out.slot_index = slot_index;
   out.tfd_index = slot_index;
   out.total_bytes = total;
-  out.doorbell = static_cast<uint32_t>((kTxQueue << 8) | (slot_index & 0xFF));
+  out.doorbell = static_cast<uint32_t>((regs::g_tx_queue << 8) | (slot_index & 0xFF));
   // iwm_update_sched: len + CRC(4) + delimiter(4), rounded to dwords.
   out.bc_ent = static_cast<uint16_t>(((len + 8 + 3) / 4) | (kMonitorStaId << 12));
   return true;
@@ -560,7 +560,7 @@ class CommandChannel {
   // Program the command queue's TFD ring base. Called after apm_init, before
   // firmware upload (itlwm iwm_nic_tx_init runs inside iwm_nic_init there).
   void program_base() {
-    _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
+    _hw.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_cmd_queue),
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
   }
 
@@ -574,7 +574,7 @@ class CommandChannel {
   // bc_ent = howmany(0 + CRC(4) + delim(4), 4) = 2, sta_id = 0. Passing the
   // command length here (e.g. 16 instead of 2) makes the SCD read past the
   // buffer and the uCode silently ignores the doorbell.
-  void update_sched(unsigned cur) { update_sched(kCmdQueue, cur, 2); }
+  void update_sched(unsigned cur) { update_sched(regs::g_cmd_queue, cur, 2); }
 
   // Generic SCD byte-count table write; qid 9 commands use bc_ent=2, data
   // queues use howmany(len + CRC + delimiter, 4) | (sta_id << 12).
@@ -621,11 +621,11 @@ class CommandChannel {
     update_sched(idx);
 
     const unsigned next = (_cur + 1) % _ring_entries;
-    const uint32_t doorbell = static_cast<uint32_t>((kCmdQueue << 8) | next);
+    const uint32_t doorbell = static_cast<uint32_t>((regs::g_cmd_queue << 8) | next);
 
     auto kick = [&]() {
       if (!nic_lock(_hw)) return false;
-      _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
+      _hw.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_cmd_queue),
                   static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
       _hw.write32(regs::HBUS_TARG_WRPTR, doorbell);
       nic_unlock(_hw);
@@ -641,7 +641,7 @@ class CommandChannel {
         for (size_t b = 0; b < rb_count; ++b) {
           CmdResponse resp;
           if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
-                            dma::kDmaPageBytes, code, kCmdQueue, idx, resp)) {
+                            dma::kDmaPageBytes, code, static_cast<uint8_t>(regs::g_cmd_queue), idx, resp)) {
             if (resp.firmware_error) {
               char eb[96];
               std::snprintf(eb, sizeof(eb),

@@ -576,9 +576,9 @@ inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
     log.add(b);
   }
   if (cmd_ring_pa) {
-    hw.write32(FH_MEM_CBBC_QUEUE(9),
+    hw.write32(FH_MEM_CBBC_QUEUE(g_cmd_queue),
                static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu));
-    log.add("nic: command queue 9 CBBC=0x" +
+    log.add("nic: command queue " + std::to_string(g_cmd_queue) + " CBBC=0x" +
             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
                   static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
   }
@@ -865,7 +865,7 @@ inline bool post_alive(HwAccess &hw, uint32_t sched_base,
 
   // 4. iwm_enable_ac_txq(cmdqid=9, TX_FIFO_CMD=7): deactivate, clear aggregation,
   //    reset RDPTR/context, set window+frame limit, then activate the queue.
-  const unsigned q = CMD_QUEUE_ID;
+  const unsigned q = g_cmd_queue;
   hw.write32(HBUS_TARG_WRPTR, (q << 8) | 0);
   write_prph(hw, SCD_QUEUE_STATUS_BITS(q),
              (0u << SCD_QUEUE_STTS_POS_ACTIVE) |

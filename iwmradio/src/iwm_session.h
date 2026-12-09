@@ -144,6 +144,19 @@ class IwmRadioSession {
     if (kw_seg && kw_seg->va) std::memset(kw_seg->va, 0, kw_seg->bytes);
     _kw_pa = kw_seg && kw_seg->mapped() ? kw_seg->pa : 0;
 
+    // Queue plan. DQA_SUPPORT (capa 12) ucode on the AC 3168 asserted
+    // BAD_COMMAND on BINDING in legacy queue mode; Linux (DQA mandatory since
+    // 4.14) and OpenBSD iwm always run it in DQA mode: command queue 0, AUX
+    // 1, monitor inject 2, plus DQA_ENABLE_CMD. The 3165 keeps the legacy
+    // plan it was brought up with (queue 9 / 15).
+    _dqa = _proxy.device() == regs::kDevice3168 && (_image.capa_flags[0] & (1u << 12));
+    regs::g_cmd_queue = _dqa ? 0 : regs::CMD_QUEUE_ID;
+    regs::g_aux_queue = _dqa ? 1 : 15;
+    regs::g_tx_queue = _dqa ? 2 : 15;
+    L(std::string("session: queues ") + (_dqa ? "DQA" : "legacy") + " (cmd " +
+      std::to_string(regs::g_cmd_queue) + ", aux " + std::to_string(regs::g_aux_queue) +
+      ", inject " + std::to_string(regs::g_tx_queue) + ")");
+
     // Stage 1: load the INIT ucode. itlwm always starts hardware once with
     // INIT, runs a short calibration command sequence, then stops/restarts and
     // loads the REGULAR (runtime) ucode. Uploading both images in one shot left
@@ -255,16 +268,50 @@ class IwmRadioSession {
     if (!send_checked(cmd::kPhyConfigCmd, phy_cfg, sizeof(phy_cfg), "PHY_CONFIG", error)) return false;
     if (!send_checked(cmd::kBtConfig, bt, sizeof(bt), "BT_CONFIG", error)) return false;
 
+    // iwm_send_dqa_cmd: DQA_ENABLE_CMD (DATA_PATH_GROUP 5, opcode 0) is a
+    // wide command: [opcode][group][idx][qid] + {le16 len, u8 reserved,
+    // u8 version} + {le32 cmd_queue}. CommandChannel writes the first 4 bytes
+    // (flags = group id), so the payload carries the rest of the header.
+    if (_dqa) {
+      const uint8_t dqa[8] = {4, 0, 0, 0, static_cast<uint8_t>(regs::g_cmd_queue), 0, 0, 0};
+      std::string derr;
+      const uint32_t st = _cmd->send(0x00, 0x05, dqa, sizeof(dqa), false,
+                                     *_rx.buffers, _rx.rb_count, derr);
+      sleep_us_ms(5);
+      const uint32_t ci = _access.read32(regs::CSR_INT);
+      if (st == 0xFFFFFFFFu || (ci & (regs::CSR_INT_BIT_SW_ERR | regs::CSR_INT_BIT_HW_ERR))) {
+        L("DQA_ENABLE -> failed: " + derr);
+        dump_fw_error();
+        error = "firmware error after DQA_ENABLE";
+        return false;
+      }
+      L("DQA_ENABLE sent (cmd queue " + std::to_string(regs::g_cmd_queue) + ")");
+    }
+
     // AUX station + AC queue, then the monitor inject queue. Without a station
     // and an enabled queue the uCode has nowhere to route RX frames.
-    fwload::enable_ac_txq(_access, rr.sched_base, 15, 5 /* IWM_TX_FIFO_MCAST */, plog2);
-    for (const auto &line : plog2.lines) L(line);
+    if (_dqa) {
+      // iwm_add_aux_sta DQA path: iwm_enable_txq(AUX_STA_ID, DQA_AUX_QUEUE,
+      // TX_FIFO_MCAST, tid IWM_MAX_TID_COUNT) = WRPTR reset + SCD_QUEUE_CFG.
+      if (fwload::nic_lock(_access)) {
+        _access.write32(regs::HBUS_TARG_WRPTR, (regs::g_aux_queue << 8) | 0);
+        fwload::nic_unlock(_access);
+      }
+      uint8_t auxq[cmd::kScdQueueCfgBytes] = {};
+      cmd::build_scd_queue_cfg_cmd(auxq, static_cast<uint8_t>(regs::g_aux_queue), 1,
+                                   5 /* IWM_TX_FIFO_MCAST */, 0, 8, false);
+      if (!send_checked(cmd::kScdQueueCfg, auxq, sizeof(auxq),
+                        "SCD_QUEUE_CFG aux", error)) return false;
+    } else {
+      fwload::enable_ac_txq(_access, rr.sched_base, 15, 5 /* IWM_TX_FIFO_MCAST */, plog2);
+      for (const auto &line : plog2.lines) L(line);
+    }
     uint8_t aux[cmd::kAddStaCmdBytes] = {};
     cmd::AddStaParams auxp;
     auxp.sta_id = 1;       // IWM_AUX_STA_ID
     auxp.mac_id = 4;       // IWM_MAC_INDEX_AUX
     auxp.station_type = 4; // IWM_STA_AUX_ACTIVITY
-    auxp.queue_mask = 1u << 15;
+    auxp.queue_mask = 1u << regs::g_aux_queue;
     auxp.sta_type_api = sta_type_api;
     const uint8_t zero_addr[6] = {};
     auxp.addr = zero_addr;
@@ -272,7 +319,12 @@ class IwmRadioSession {
     if (!send_checked(cmd::kAddSta, aux, sta_type_api ? sizeof(aux) : sizeof(aux) - 4,
                       "ADD_STA aux", error, true)) return false;
     uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
-    cmd::build_scd_queue_cfg_cmd(scdq, 15, 2, 1 /* IWM_TX_FIFO_BE */, 0, 8, false);
+    if (_dqa && fwload::nic_lock(_access)) {
+      _access.write32(regs::HBUS_TARG_WRPTR, (regs::g_tx_queue << 8) | 0);
+      fwload::nic_unlock(_access);
+    }
+    cmd::build_scd_queue_cfg_cmd(scdq, static_cast<uint8_t>(regs::g_tx_queue), 2,
+                                 1 /* IWM_TX_FIFO_BE */, 0, 8, false);
     if (!send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq),
                       "SCD_QUEUE_CFG monitor", error)) return false;
 
@@ -309,10 +361,10 @@ class IwmRadioSession {
     std::vector<uint8_t> bind(cmd::kBindingCmdBytes, 0);
     cmd::build_binding_cmd(bind.data());
     if (!send_checked(cmd::kBindingContextCmd, bind.data(), bind.size(),
-                      "BINDING_CONTEXT", error)) return false;
+                      "BINDING_CONTEXT", error, true)) return false;
     std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
     cmd::build_add_sta_cmd_ex(sta.data(), sta.size(),
-                              cmd::AddStaParams{2, 0, 1, 1u << 15,
+                              cmd::AddStaParams{2, 0, 1, 1u << regs::g_tx_queue,
                                                 sta_type_api, nullptr});
     if (!send_checked(cmd::kAddSta, sta.data(),
                       sta_type_api ? sta.size() : sta.size() - 4,
@@ -430,9 +482,9 @@ class IwmRadioSession {
                          idx, frame, len, slot_pa, scratch_pa, pc, error)) {
       L("tx: prepare failed: " + error); return false;
     }
-    _cmd->update_sched(cmd::kTxQueue, idx, pc.bc_ent);
+    _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
     if (!fwload::nic_lock(_access)) { L("tx: nic_lock failed"); return false; }
-    _access.write32(regs::FH_MEM_CBBC_QUEUE(cmd::kTxQueue),
+    _access.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_tx_queue),
                     static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
     _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
     fwload::nic_unlock(_access);
@@ -724,6 +776,7 @@ class IwmRadioSession {
   DmaBuf _scratch;
   uint64_t _kw_pa = 0; // FH keep-warm page (FH_KW_MEM_ADDR_REG)
   uint32_t _err_table = 0; // REGULAR ucode error_event_table_ptr
+  bool _dqa = false; // DQA queue plan (AC 3168)
   uint8_t _valid_tx = 0x3, _valid_rx = 0x3; // from PHY_SKU (1x1 on the AC 3168)
   std::map<uint32_t, std::vector<uint8_t>> _phy_db; // (type << 16 | group) -> data
   fwload::RxAliveRing _rx;

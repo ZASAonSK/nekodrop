@@ -279,6 +279,13 @@ constexpr uint32_t SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK = 0x007F0000;
 constexpr uint32_t SCD_FRAME_LIMIT = 64;
 // Command queue and FIFO (non-DQA 7000 path): IWM_CMD_QUEUE=9, TX_FIFO_CMD=7.
 constexpr uint32_t CMD_QUEUE_ID = 9;
+// Queue numbers in use for this session. Legacy (non-DQA) ucode: command
+// queue 9, AUX/monitor-inject queue 15. DQA ucode (the AC 3168, as Linux and
+// OpenBSD always run it): command 0, AUX 1, monitor inject 2. Chosen once per
+// session, before the first start_hw, by iwm::session.
+inline unsigned g_cmd_queue = CMD_QUEUE_ID;
+inline unsigned g_aux_queue = 15;
+inline unsigned g_tx_queue = 15;
 constexpr uint32_t TX_FIFO_CMD  = 7;
 // SCD auto-retry chicken bit (FH_TX_CHICKEN_BITS_REG).
 constexpr uint32_t FH_TX_CHICKEN_BITS_REG = FH_MEM_LOWER_BOUND + 0xE98;
