@@ -96,7 +96,10 @@ class IwmRadioSession {
     if (!_pool.init(kScanPages, 1, error)) {
       L("session: AWE pool failed: " + error); return false;
     }
-    for (int round = 0; round < 12 && _pool.longest_run() < 8; ++round) {
+    // Need several physically-contiguous runs: fw-scratch(8), sched(5) and
+    // cmd-ring(8) each claim their own aligned run. Grow until we have enough
+    // 8-page runs, not just one, or map() fails on a fragmented allocation.
+    for (int round = 0; round < 12 && _pool.runs_of(8) < 3; ++round) {
       const uint64_t locked = uint64_t(_pool.pages_locked()) * kDmaPageBytes;
       const uint64_t avail = AweDmaPool::available_bytes();
       const uint64_t reserve = std::max<uint64_t>(1024ULL << 20, (locked + avail) / 4);
