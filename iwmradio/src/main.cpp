@@ -618,12 +618,18 @@ int main(int argc, char **argv) {
       ready = true;
       log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
       uint64_t total_rx = 0;
+      auto last_stat = std::chrono::steady_clock::now();
       while (!stopping()) {
         int n = session->poll(enqueue_rx);
         if (n) {
           total_rx += n;
           if (total_rx <= 5 || total_rx % 100 == 0)
             log_line("rx: delivered " + std::to_string(total_rx) + " frame(s)");
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_stat).count() >= 2) {
+          log_line(session->rx_stats());
+          last_stat = now;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }

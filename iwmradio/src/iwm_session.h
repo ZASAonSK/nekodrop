@@ -221,6 +221,38 @@ class IwmRadioSession {
   uint8_t channel() const { return _channel; }
   bool open() const { return _open; }
 
+  // Diagnostic summary of the RX ring: status word + per-code packet counts.
+  std::string rx_stats() const {
+    if (!_rx.status || !_rx.buffers) return "rx: no ring";
+    const uint8_t *st = _rx.status->va;
+    char b[96];
+    std::snprintf(b, sizeof(b), "closed=%u finished=%u",
+                  rd16le(st), rd16le(st + 4));
+    std::string s = std::string("rx-status ") + b;
+    unsigned counts[256] = {};
+    unsigned nonempty = 0;
+    for (size_t rb = 0; rb < _rx.rb_count; ++rb) {
+      const uint8_t *p = _rx.buffers->va + rb * kDmaPageBytes;
+      size_t off = 0;
+      while (off + 8 <= kDmaPageBytes) {
+        const uint32_t lnf = rd32le(p + off);
+        const uint32_t flen = lnf & 0x3FFF;
+        if (lnf == 0 || lnf == 0xFFFFFFFFu || flen < 8 ||
+            off + 4 + flen > kDmaPageBytes) break;
+        counts[p[off + 4]]++;
+        ++nonempty;
+        off += 4 + ((flen + 3) & ~size_t(3));
+      }
+    }
+    s += " nonempty=" + std::to_string(nonempty);
+    for (unsigned c = 0; c < 256; ++c)
+      if (counts[c]) {
+        char x[32]; std::snprintf(x, sizeof(x), " code[%02X]=%u", c, counts[c]);
+        s += x;
+      }
+    return s;
+  }
+
   void stop() {
     if (!_open) return;
     _open = false;
