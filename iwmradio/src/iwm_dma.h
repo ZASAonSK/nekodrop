@@ -117,6 +117,11 @@ struct RingGeometry {
 inline uint32_t rx_config_value() {
   return regs::FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL |
          regs::FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL |
+         // IWM_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY ("HW bug"): itlwm/OpenBSD
+         // and iwlwifi always set it. Without it the RX DMA can stall once
+         // air frames start flowing, which wedged the AC 3168's ucode on
+         // the first MAC context (watchdog 0x34).
+         0x00000004u |
          (static_cast<uint32_t>(regs::RX_QUEUE_SIZE_LOG) << regs::FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS) |
          (static_cast<uint32_t>(regs::RX_RB_TIMEOUT) << 4);
 }

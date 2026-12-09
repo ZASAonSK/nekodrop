@@ -252,6 +252,22 @@ class IwmRadioSession {
     for (const auto &line : plog2.lines) L(line);
     _cmd->reset();          // REGULAR ucode reload cleared the firmware queue
     _cmd->program_base();
+    if (_dqa) {
+      // iwm_nic_tx_init gives every TX queue a real (empty) TFD ring. Point
+      // all non-command queues at the zeroed inject ring instead of leaving
+      // their CBBC at 0, so the ucode never fetches from physical page 0.
+      const DmaSegment *txr = seg("tx-ring");
+      if (txr && txr->va && fwload::nic_lock(_access)) {
+        std::memset(txr->va, 0, txr->bytes);
+        for (unsigned q = 0; q < 31; ++q) {
+          if (q == regs::g_cmd_queue) continue;
+          _access.write32(regs::FH_MEM_CBBC_QUEUE(q),
+                          static_cast<uint32_t>((txr->pa >> 8) & 0x0FFFFFFFu));
+        }
+        fwload::nic_unlock(_access);
+        L("nic: TX queues 0-30 (except cmd) -> empty ring");
+      }
+    }
     // The runtime uCode needs a moment after RELEASE before it services host
     // commands (itlwm sleeps after run_init_mvm_ucode). Without this the first
     // command's reply is missed. Clear INIT-phase replies from the RX buffers
