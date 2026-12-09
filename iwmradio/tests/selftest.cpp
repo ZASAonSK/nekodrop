@@ -512,6 +512,21 @@ int main() {
     check(phy[20] == 3 && phy[24] == static_cast<uint8_t>(rxchain & 0xFF),
           "cmd: PHY_CONTEXT tx/rx chain info encoded");
   }
+  // MAC_CONTEXT (listener) and BINDING payloads.
+  {
+    uint8_t macctx[iwm::cmd::kMacContextBytes] = {};
+    const uint8_t addr[6] = {0x02, 0, 0, 0, 0, 0x01};
+    iwm::cmd::build_mac_context_cmd(macctx, addr);
+    check(macctx[8] == 2 && macctx[24] == 0xFF && macctx[29] == 0xFF,
+          "cmd: MAC_CONTEXT listener type + broadcast BSSID");
+    check(macctx[52] == 0x47 && macctx[53] == 0x10,
+          "cmd: MAC_CONTEXT promiscuous filter flags");
+    uint8_t bind[iwm::cmd::kBindingCmdBytes] = {};
+    iwm::cmd::build_binding_cmd(bind);
+    check(bind[4] == 1 && bind[12] == 0xFF && bind[13] == 0xFF &&
+          bind[20] == 0,
+          "cmd: BINDING action=ADD, invalid macs, phy=0");
+  }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;

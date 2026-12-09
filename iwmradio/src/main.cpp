@@ -322,7 +322,37 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     }
     log_line("cmd-test: PHY_CONTEXT sent (fire-and-forget, no reply expected)");
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    log_line("cmd-test: OK (TX_ANT round-trip + PHY_CONTEXT sent)");
+
+    // MAC_CONTEXT (0x28): listener MAC, promiscuous filters. Also flags=0.
+    uint8_t macctx[iwm::cmd::kMacContextBytes] = {};
+    const uint8_t test_addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    iwm::cmd::build_mac_context_cmd(macctx, test_addr);
+    const uint32_t mac_status =
+        channel.send(0x28, 0, macctx, sizeof(macctx), false,
+                     *rx_ring.buffers, rx_ring.rb_count, cerr);
+    if (mac_status == 0xFFFFFFFFu) {
+      log_line("cmd-test: MAC_CONTEXT FAILED: " + cerr);
+      return 1;
+    }
+    log_line("cmd-test: MAC_CONTEXT sent (listener, promiscuous)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // BINDING (0x2b): bind PHY(0) + MAC(0). this one DOES expect status.
+    uint8_t binding[iwm::cmd::kBindingCmdBytes] = {};
+    iwm::cmd::build_binding_cmd(binding);
+    uint32_t bind_status = 0xFFFFFFFFu;
+    for (unsigned attempt = 0; attempt < 5 && bind_status == 0xFFFFFFFFu; ++attempt) {
+      if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      bind_status = channel.send(0x2b, 0, binding, sizeof(binding), true,
+                                 *rx_ring.buffers, rx_ring.rb_count, cerr);
+    }
+    if (bind_status == 0xFFFFFFFFu) {
+      log_line("cmd-test: BINDING FAILED: " + cerr);
+      return 1;
+    }
+    log_line("cmd-test: BINDING status=0x" +
+             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", bind_status); return std::string(b); }());
+    log_line("cmd-test: OK (monitor contexts: PHY + MAC + BINDING)");
   }
   return 0;
 }

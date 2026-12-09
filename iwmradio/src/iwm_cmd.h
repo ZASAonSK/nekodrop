@@ -206,6 +206,48 @@ inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel
   w32(32, 0);  // dsp_cfg_flags
 }
 
+// struct iwm_mac_ctx_cmd (API v1), monitor/listener flavour, 132 bytes:
+//   hdr(16) addr(16) rates/filters(24) qos_flags(4) ac[5]*8(40) union(32)
+// monitor path (itlwm iwm_mac_ctxt_cmd_common early-return + monitor filters):
+//   mac_type=LISTENER(2), tsf_id=0, bssid=broadcast, filter=promisc|ctrl|grp|
+//   beacon|probe_req|crc32, rates/qos/ac/union all zero.
+constexpr size_t kMacContextBytes = 132;
+inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
+                                  const uint8_t addr[6]) {
+  std::memset(out, 0, kMacContextBytes);
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w32(0, 0);   // id_and_color = 0
+  w32(4, 1);   // action = ADD
+  w32(8, 2);   // mac_type = IWM_FW_MAC_TYPE_LISTENER
+  w32(12, 0);  // tsf_id = TSF_A
+  if (addr) std::memcpy(out + 16, addr, 6);   // node_addr @16, reserved @22
+  std::memset(out + 24, 0xFF, 6);             // bssid @24 = broadcast, reserved @30
+  // filter_flags @52: cck_rates@32 ofdm@36 protection@40 cck_short@44
+  // short_slot@48 filter@52 qos@56 ac[5]@60..99 union@100..131
+  constexpr uint32_t kFilter =
+      (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 11) | (1u << 12);
+  w32(52, kFilter);
+}
+
+// struct iwm_binding_cmd_v1, 24 bytes: id_and_color, action, macs[3], phy.
+// macs[0]=MAC(0,0)=0, macs[1..2]=INVALID, phy=PHY(0,0)=0. lmac_id omitted in
+// v1 (used when CDB is not supported, which is the 3165 case).
+constexpr size_t kBindingCmdBytes = 24;
+inline void build_binding_cmd(uint8_t out[kBindingCmdBytes]) {
+  std::memset(out, 0, kBindingCmdBytes);
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w32(0, 0);           // id_and_color = PHY(0,0)
+  w32(4, 1);           // action = ADD
+  w32(8, 0);           // macs[0] = MAC(0,0)
+  w32(12, 0xFFFFFFFFu); // macs[1] = INVALID
+  w32(16, 0xFFFFFFFFu); // macs[2] = INVALID
+  w32(20, 0);          // phy = PHY(0,0)
+}
+
 // Diagnostic: dump the RX status and the first bytes of each receive buffer
 // so a real-card run reveals whether a reply landed and where. Only RBs whose
 // len_n_flags looks valid (not all-ones) are shown.
