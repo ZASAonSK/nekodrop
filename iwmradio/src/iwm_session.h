@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -180,7 +181,19 @@ class IwmRadioSession {
 
     // iwm_run_init_mvm_ucode: BT config -> SF off -> TX antennas -> PHY config.
     const bool sta_type_api = (_image.api_flags & kUcodeApiStaType) != 0;
-    const uint8_t ant[4] = {0x03, 0, 0, 0};
+    // Valid antennas come from the firmware's PHY_SKU (FW_PHY_CFG_TX_CHAIN /
+    // RX_CHAIN, bits 16-19 / 20-23), as iwm_fw_valid_tx_ant() does. The 3165
+    // is 2x2 (0x3); the AC 3168 is 1x1 (0x1) and must not be told about B.
+    _valid_tx = static_cast<uint8_t>((_image.phy_config >> 16) & 0xF);
+    _valid_rx = static_cast<uint8_t>((_image.phy_config >> 20) & 0xF);
+    if (!_valid_tx) _valid_tx = 0x3;
+    if (!_valid_rx) _valid_rx = 0x3;
+    {
+      char b[64];
+      std::snprintf(b, sizeof(b), "antennas: tx=0x%X rx=0x%X", _valid_tx, _valid_rx);
+      L(b);
+    }
+    const uint8_t ant[4] = {_valid_tx, 0, 0, 0};
     if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "INIT TX_ANT", error)) return false;
     uint8_t bt[cmd::kBtConfigBytes] = {};
     cmd::build_bt_config_cmd(bt);
@@ -193,8 +206,11 @@ class IwmRadioSession {
                            _image.default_calib[1].flow_trigger,
                            _image.default_calib[1].event_trigger);
     if (!send_checked(cmd::kPhyConfigCmd, phy_cfg, sizeof(phy_cfg), "INIT PHY_CONFIG", error)) return false;
-    // itlwm sleeps 2s for INIT_COMPLETE/CALIB_COMPLETE notifications.
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // The INIT ucode now calibrates and reports each result as a
+    // CALIB_RES_NOTIF_PHY_DB packet, then INIT_COMPLETE. Keep them: the
+    // REGULAR ucode needs them back (PHY_DB_CMD) before any PHY context, or
+    // it asserts on PHY_CONTEXT (seen on the AC 3168: error_id 0x14FE).
+    collect_phy_db();
 
     // Stage 2: stop the INIT image, restart hardware, load the REGULAR ucode.
     fwload::BringUpLog stop_log;
@@ -229,8 +245,10 @@ class IwmRadioSession {
     if (_rx.buffers && _rx.buffers->va)
       std::memset(_rx.buffers->va, 0, _rx.buffers->bytes);
 
-    // Runtime init sequence: TX_ANT, PHY_CONFIG, BT_CONFIG.
+    // Runtime init sequence (iwl_mvm_up / iwm_init_hw): TX_ANT, PHY_DB,
+    // PHY_CONFIG, BT_CONFIG.
     if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "TX_ANT", error)) return false;
+    if (!send_phy_db(error)) return false;
     cmd::build_phy_cfg_cmd(phy_cfg, _image.phy_config,
                            _image.default_calib[0].flow_trigger,
                            _image.default_calib[0].event_trigger);
@@ -261,7 +279,7 @@ class IwmRadioSession {
     // PHY contexts (3 on 7000-series), listener MAC, binding, monitor station.
     for (uint8_t id = 0; id < 3; ++id) {
       uint8_t phy[cmd::kPhyContextBytes] = {};
-      cmd::build_phy_context_cmd(phy, channel, 0x3, 0x3, id);
+      cmd::build_phy_context_cmd(phy, channel, _valid_tx, _valid_rx, id);
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
                         "PHY_CONTEXT", error)) return false;
     }
@@ -494,7 +512,7 @@ class IwmRadioSession {
   // by idx is also unsafe.
   bool send_checked(uint8_t code, const uint8_t *payload, size_t len,
                     const char *name, std::string &error,
-                    bool want_resp = false) {
+                    bool want_resp = false, bool quiet = false) {
     const uint32_t status = _cmd->send(code, 0, payload, len, want_resp,
                                        *_rx.buffers, _rx.rb_count, error);
     // A fire-and-forget command gets no reply, so a ucode assert it causes
@@ -517,7 +535,97 @@ class IwmRadioSession {
       dump_fw_error();
       return false;
     }
-    L(std::string(name) + (want_resp ? " ok (reply)" : " sent"));
+    if (!quiet) L(std::string(name) + (want_resp ? " ok (reply)" : " sent"));
+    return true;
+  }
+
+  // Every packet in the RX buffers. Packets are packed into an RB at
+  // FH_RSCSR_FRAME_ALIGN (0x40) steps: [len_n_flags:4][code][flags][idx][qid]
+  // [payload]; len_n_flags counts the 4-byte header, not itself.
+  template <class Fn> void for_each_rx_packet(Fn fn) const {
+    if (!_rx.buffers || !_rx.buffers->va) return;
+    for (size_t b = 0; b < _rx.rb_count; ++b) {
+      const uint8_t *rb = _rx.buffers->va + b * kDmaPageBytes;
+      size_t off = 0;
+      while (off + 8 <= kDmaPageBytes) {
+        const uint32_t lnf = rd32le(rb + off);
+        if (lnf == 0 || lnf == 0xFFFFFFFFu || lnf == 0x55550000u) break;
+        const uint32_t flen = lnf & 0x3FFFu;
+        if (flen < 4 || off + 4 + flen > kDmaPageBytes) break;
+        fn(rb[off + 4], rb + off + 8, static_cast<size_t>(flen - 4));
+        off += (4 + static_cast<size_t>(flen) + 0x3F) & ~static_cast<size_t>(0x3F);
+      }
+    }
+  }
+
+  // iwm_phy_db_set_section: keep CFG (1) and CALIB_NCH (2) once, and the
+  // per-channel-group CALIB_CHG_PAPD (4) / CALIB_CHG_TXP (5) by group id.
+  void collect_phy_db() {
+    static constexpr uint8_t kCalibResNotifPhyDb = 0x6B;
+    _phy_db.clear();
+    bool complete = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    do {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      complete = false;
+      for_each_rx_packet([&](uint8_t code, const uint8_t *, size_t) {
+        if (code == cmd::kInitCompleteNotif) complete = true;
+      });
+    } while (!complete && std::chrono::steady_clock::now() < deadline);
+    unsigned papd = 0, txp = 0, other = 0;
+    for_each_rx_packet([&](uint8_t code, const uint8_t *p, size_t len) {
+      if (code != kCalibResNotifPhyDb || len < 4) return;
+      const uint16_t type = rd16le(p);
+      const uint16_t size = rd16le(p + 2);
+      if (4u + size > len) return;
+      std::vector<uint8_t> data(p + 4, p + 4 + size);
+      uint32_t key = uint32_t(type) << 16;
+      if ((type == 4 || type == 5) && size >= 2) key |= rd16le(p + 4);
+      else if (type != 1 && type != 2) { ++other; return; }
+      _phy_db[key] = std::move(data);
+    });
+    for (const auto &kv : _phy_db) {
+      if ((kv.first >> 16) == 4) ++papd;
+      if ((kv.first >> 16) == 5) ++txp;
+    }
+    char b[160];
+    std::snprintf(b, sizeof(b),
+                  "phy-db: INIT_COMPLETE %s, %u sections (cfg %s, nch %s, papd %u, txp %u, other %u)",
+                  complete ? "seen" : "NOT seen", static_cast<unsigned>(_phy_db.size()),
+                  _phy_db.count(1u << 16) ? "yes" : "no", _phy_db.count(2u << 16) ? "yes" : "no",
+                  papd, txp, other);
+    L(b);
+  }
+
+  // iwm_send_phy_db_data: CFG, CALIB_NCH, then every PAPD and TXP group,
+  // each as PHY_DB_CMD {le16 type, le16 length, data}. std::map order is
+  // exactly that (type in the key's high half).
+  bool send_phy_db(std::string &error) {
+    static constexpr uint8_t kPhyDbCmd = 0x6C;
+    if (_phy_db.empty()) {
+      L("phy-db: WARNING nothing collected from INIT; PHY contexts may fail");
+      return true;
+    }
+    unsigned sent = 0;
+    for (const auto &kv : _phy_db) {
+      const uint16_t type = static_cast<uint16_t>(kv.first >> 16);
+      const auto &d = kv.second;
+      if (4 + d.size() > cmd::kMaxPayload) {
+        L("phy-db: section type " + std::to_string(type) + " too large (" +
+          std::to_string(d.size()) + " B), skipped");
+        continue;
+      }
+      std::vector<uint8_t> p(4 + d.size());
+      p[0] = static_cast<uint8_t>(type);
+      p[1] = static_cast<uint8_t>(type >> 8);
+      p[2] = static_cast<uint8_t>(d.size());
+      p[3] = static_cast<uint8_t>(d.size() >> 8);
+      if (!d.empty()) std::memcpy(p.data() + 4, d.data(), d.size());
+      if (!send_checked(kPhyDbCmd, p.data(), p.size(), "PHY_DB", error, false, true))
+        return false;
+      ++sent;
+    }
+    L("phy-db: sent " + std::to_string(sent) + " section(s) to the REGULAR ucode");
     return true;
   }
 
@@ -597,6 +705,8 @@ class IwmRadioSession {
   DmaBuf _scratch;
   uint64_t _kw_pa = 0; // FH keep-warm page (FH_KW_MEM_ADDR_REG)
   uint32_t _err_table = 0; // REGULAR ucode error_event_table_ptr
+  uint8_t _valid_tx = 0x3, _valid_rx = 0x3; // from PHY_SKU (1x1 on the AC 3168)
+  std::map<uint32_t, std::vector<uint8_t>> _phy_db; // (type << 16 | group) -> data
   fwload::RxAliveRing _rx;
   std::unique_ptr<cmd::CommandChannel> _cmd;
   std::unordered_set<uint64_t> _seen;
