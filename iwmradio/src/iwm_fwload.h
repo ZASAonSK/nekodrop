@@ -160,8 +160,12 @@ inline void arm_rx_ring(HwAccess &hw, const RxAliveRing &ring, BringUpLog &log) 
   std::memset(ring.buffers->va, 0, ring.rb_count * dma::kDmaPageBytes);
   const auto plan = dma::arm_rx(ring.status->pa, ring.rbd->pa);
   for (const auto &w : plan.writes) hw.write32(w.offset, w.value);
+  // Tell uCode how many RX buffers are available. Without the WIDX_TRG the
+  // ALIVE packet still lands (early boot path) but later command replies have
+  // no RB to be written into -- the exact symptom on the real 3165.
+  hw.write32(regs::RFH_Q0_FRBDCB_WIDX_TRG, 8);
   log.add("rx: armed " + std::to_string(ring.rb_count) +
-          " RBs (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
+          " RBs, WIDX_TRG=8 (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
               static_cast<unsigned long long>(ring.status->pa)); return std::string(b); }() + ")");
 }
 

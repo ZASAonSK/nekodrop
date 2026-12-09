@@ -100,6 +100,10 @@ constexpr uint32_t HBUS_TARG_MEM_WADDR = HBUS_BASE + 0x010;
 constexpr uint32_t HBUS_TARG_MEM_WDAT  = HBUS_BASE + 0x018;
 constexpr uint32_t HBUS_TARG_MEM_RDAT  = HBUS_BASE + 0x01C;
 constexpr uint32_t HBUS_TARG_WRPTR     = HBUS_BASE + 0x060;
+// RFH RX free-buffer write-index trigger: tells uCode how many RBs are
+// available. Without this the ALIVE packet lands but command replies have
+// no RX buffer (itlwm iwm_nic_rx_init writes 8 after arming the ring).
+constexpr uint32_t RFH_Q0_FRBDCB_WIDX_TRG = 0x1C80;
 // APMG peripheral registers (PRPH_BASE=0, APMG_BASE=0x3000).
 constexpr uint32_t APMG_CLK_EN_REG        = 0x3004;
 constexpr uint32_t APMG_CLK_VAL_DMA_CLK_RQT = 0x00000200;
