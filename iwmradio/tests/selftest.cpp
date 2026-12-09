@@ -325,6 +325,9 @@ int main() {
   {
     iwm::hw::MemoryHwAccess mem;
     mem.set_auto_clock(true);
+    // READY state: apm_init already set INIT_DONE, so nic_lock can acquire MAC.
+    mem.set_bits(iwm::regs::CSR_GP_CNTRL,
+                 iwm::regs::CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
     std::string perr;
     iwm::fwload::BringUpLog plog;
     std::vector<uint8_t> sched(4096, 0);
@@ -340,6 +343,8 @@ int main() {
     // A zero sched_base must be rejected instead of writing SRAM at offset 0.
     iwm::hw::MemoryHwAccess mem2;
     mem2.set_auto_clock(true);
+    mem2.set_bits(iwm::regs::CSR_GP_CNTRL,
+                  iwm::regs::CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
     check(!iwm::fwload::post_alive(mem2, 0, sched_buf, plog, perr),
           "fwload: post_alive rejects zero sched_base");
   }
