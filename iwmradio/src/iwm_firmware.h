@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include "iwm_regs.h"
+
 namespace iwm {
 
 constexpr uint32_t kIwmTlvUcodeMagic = 0x0A4C5749u; // "IWL\n"
@@ -215,7 +217,7 @@ inline const char *firmware_name_for_device(uint16_t device_id) {
   case 0x3165: // 7265D / AC 3165
   case 0x7265:
     return "iwm-7265-17";
-  case 0x3168: // AC 3168
+  case regs::kDevice3168: // AC 3168 (PCI 8086:24FB)
     return "iwm-3168-29";
   default:
     return nullptr;

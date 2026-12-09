@@ -23,7 +23,7 @@ function Say($m) { Write-Host $m }
 
 Say ''
 Say '=========================================================='
-Say '  3165 firmware bring-up: bind -> load -> restore'
+Say '  3165/3168 firmware bring-up: bind -> load -> restore'
 Say '=========================================================='
 Say ''
 
@@ -40,7 +40,7 @@ if (-not $radio) {
   Say '[STOP] nekodrop-radio-iwm.exe not found.'
   exit 3
 }
-if (-not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-7265-17'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-7265-17')) -and -not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-3168-29'))) {
   Say "[STOP] firmware not found in $fwDir"
   exit 4
 }
@@ -58,9 +58,9 @@ try {
   # uCode/DMA engine in an inconsistent state, which shows up as "first run's
   # host commands work, second run's first command gets no reply". A full PnP
   # re-enumeration clears residual state. Only touches the 3165.
-  Say '--- cycling 3165 (disable/enable) to clear residual state ---'
+  Say '--- cycling 3165/3168 (disable/enable) to clear residual state ---'
   $iwmDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-    Where-Object { $_.InstanceId -match 'PCI\\VEN_8086&DEV_3165' } | Select-Object -First 1
+    Where-Object { $_.InstanceId -match 'PCI\\VEN_8086&DEV_(3165|24FB)' } | Select-Object -First 1
   if ($iwmDev) {
     Disable-PnpDevice -InstanceId $iwmDev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
@@ -68,7 +68,7 @@ try {
     Start-Sleep -Seconds 4
     Say '--- card cycled ---'
   } else {
-    Say '[WARN] 3165 not found for cycling'
+    Say '[WARN] 3165/3168 not found for cycling'
   }
 
   Say '--- binding card to register proxy (Wi-Fi will drop; Ethernet is up) ---'

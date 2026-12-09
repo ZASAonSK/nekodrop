@@ -96,6 +96,13 @@ int main() {
         "3165 has a firmware name");
   check(iwm::firmware_name_for_device(iwm::regs::kDevice3168) != nullptr,
         "3168 has a firmware name");
+  // The AC 3168 is PCI 8086:24FB; 0x3168 is not a real device ID.
+  check(iwm::regs::kDevice3168 == 0x24FB, "3168 PCI device id is 24FB");
+  check(iwm::regs::supported_device(0x24FB) && !iwm::regs::supported_device(0x3168),
+        "24FB accepted, bogus 0x3168 rejected");
+  check(iwm::firmware_name_for_device(0x24FB) != nullptr &&
+            std::string(iwm::firmware_name_for_device(0x24FB)) == "iwm-3168-29",
+        "24FB loads iwm-3168-29");
   check(iwm::firmware_name_for_device(0x9999) == nullptr,
         "unknown device has no firmware name");
   check(iwm::regs::supported_device(iwm::regs::kDevice3165) &&

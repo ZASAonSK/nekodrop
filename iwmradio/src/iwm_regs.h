@@ -19,7 +19,9 @@ namespace iwm::regs {
 // PCI configuration.
 constexpr uint16_t kPciVendorIntel = 0x8086;
 constexpr uint16_t kDevice3165 = 0x3165;
-constexpr uint16_t kDevice3168 = 0x3168;
+// The AC 3168 enumerates as 8086:24FB (there is no PCI device 0x3168);
+// itlwm/OpenBSD: PCI_PRODUCT_INTEL_WL_3168_1, Linux iwlwifi: {0x24FB, ...}.
+constexpr uint16_t kDevice3168 = 0x24FB;
 constexpr uint16_t kDevice7265 = 0x7265;
 
 // ---- CSR (BAR0) registers -- 7000-series offsets (IWM_CSR_*) ----

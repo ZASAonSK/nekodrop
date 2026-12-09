@@ -49,7 +49,7 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 #
 # The supported IDs are iwxradio/src/cards.h's kDeviceIds, the register
 # proxy's INF, report.ps1's, restore.ps1's and install.ps1's check: keep them in step.
-$SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40', '3165')
+$SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40', '3165', '24FB')
 # Known Wi-Fi chips, 'vendor:device' -> kind, name. Used to name the chip and to
 # find a card that has no driver (it is then no network adapter). Never used to
 # call a device wireless by its vendor alone: Intel and Realtek make Ethernet
@@ -61,6 +61,7 @@ $WifiChips = @{
   '8086:2729' = @('intel-fw', 'Intel Ma (Meteor Lake CNVi)')
   # Intel 7000-series (iwm): on-demand monitor/inject via nekodrop-radio-iwm.exe.
   '8086:3165' = @('supported', 'Intel AC 3165 (iwm)')
+  '8086:24FB' = @('supported', 'Intel AC 3168 (iwm)')
   # Intel Wi-Fi 7 (Linux iwlwifi's Bz/Gl/Sc device IDs): BE200 and the
   # BE201-class FM radio are experimental (Concurrent and on-demand).
   '8086:272B' = @('intel-be-exp', 'Intel BE200 (Wi-Fi 7)')
@@ -357,7 +358,7 @@ if ($SelfTest) {
   function Ascii([string]$s) { return ("$s" -cmatch '^[\x09\x0A\x0D\x20-\x7E]*$') }
 
   # Exact supported IDs with a 4-hex boundary.
-  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|3165)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
+  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|3165|24FB)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
     $fail += "supported-card pattern changed: $SupportedCardPattern"
   }
   # The 3165 is now a supported iwm monitor/inject card, but a 5-digit
@@ -367,6 +368,8 @@ if ($SelfTest) {
   if ("PCI\VEN_8086&DEV_31651&SUBSYS_40108086" -match $iwm3165) { $fail += '5-digit DEV_31651 matched 3165' }
   if ("PCI\VEN_8086&DEV_3168&SUBSYS_40108086" -match $iwm3165) { $fail += 'sibling 3168 matched 3165' }
   if ("PCI\VEN_8086&DEV_3165" -notmatch $SupportedCardPattern) { $fail += '3165 missing from daily-use supported pattern' }
+  if ("PCI\VEN_8086&DEV_24FB&SUBSYS_21108086&REV_10" -notmatch $SupportedCardPattern) { $fail += 'AC 3168 (24FB) missing from daily-use supported pattern' }
+  if ("PCI\VEN_8086&DEV_24FD&SUBSYS_00108086" -match $SupportedCardPattern) { $fail += '8265 (24FD) matched the supported pattern' }
   foreach ($mtkDev in '7902', '7961', '0608', '7922', '0616') {
     if ("PCI\VEN_14C3&DEV_$mtkDev&SUBSYS_60401A3B&REV_00\4&1" -notmatch $SupportedCardPattern) { $fail += "14C3:$mtkDev not accepted" }
     if ("PCI\VEN_14C3&DEV_$($mtkDev)1&SUBSYS_60401A3B" -match $SupportedCardPattern) { $fail += "5-digit DEV_$($mtkDev)1 matched as MediaTek" }
@@ -678,7 +681,7 @@ $pnpAll = @(Get-PnpDevice -PresentOnly)
 # Active:false and nothing binds the card automatically, so this cannot take
 # Wi-Fi away by itself. The caller must opt in with -AllowIwmScaffold.
 $iwmScaffoldForDiagnostics = $AllowIwmScaffold -and @($pnpAll | Where-Object {
-  "$($_.InstanceId)" -match '^PCI\\VEN_8086&DEV_3165(?=&|\\|$)'
+  "$($_.InstanceId)" -match '^PCI\\VEN_8086&DEV_(3165|24FB)(?=&|\\|$)'
 }).Count -gt 0
 if (-not $iwmScaffoldForDiagnostics -and -not ($pnpAll | Where-Object { Test-SupportedWifiCard $_ })) {
   $cnviWifi7 = $pnpAll | Where-Object { Test-UnportedCnviRadio $_ } | Select-Object -First 1
@@ -696,7 +699,7 @@ if (-not $iwmScaffoldForDiagnostics -and -not ($pnpAll | Where-Object { Test-Sup
   throw $refusal
 }
 if ($iwmScaffoldForDiagnostics) {
-  Write-Host 'NOTE: diagnostic install for Intel AC 3165 (iwm scaffold); the card stays inactive and will not be taken over.'
+  Write-Host 'NOTE: diagnostic install for Intel AC 3165/3168 (iwm scaffold); the card stays inactive and will not be taken over.'
 }
 
 'Files'

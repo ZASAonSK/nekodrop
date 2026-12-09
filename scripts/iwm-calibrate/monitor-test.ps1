@@ -22,7 +22,7 @@ function Say($m) { Write-Host $m }
 
 Say ''
 Say '=========================================================='
-Say '  3165 monitor test: bind -> daemon -> restore'
+Say '  3165/3168 monitor test: bind -> daemon -> restore'
 Say '=========================================================='
 Say ''
 
@@ -34,7 +34,7 @@ if (-not $priv) {
 }
 Say "[OK] privilege in token: $($priv.Line.Trim())"
 if (-not $radio) { Say '[STOP] nekodrop-radio-iwm.exe not found.'; exit 3 }
-if (-not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-7265-17'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-7265-17')) -and -not (Test-Path -LiteralPath (Join-Path $fwDir 'iwm-3168-29'))) {
   Say "[STOP] firmware not found in $fwDir"; exit 4
 }
 Say "[OK] radio: $radio"
@@ -43,7 +43,7 @@ Say "[OK] firmware dir: $fwDir"
 $bound = $false
 try {
   $iwmDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-    Where-Object { $_.InstanceId -match 'PCI\\VEN_8086&DEV_3165' } | Select-Object -First 1
+    Where-Object { $_.InstanceId -match 'PCI\\VEN_8086&DEV_(3165|24FB)' } | Select-Object -First 1
   if ($iwmDev) {
     Disable-PnpDevice -InstanceId $iwmDev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2

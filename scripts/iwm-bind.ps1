@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Binds / restores ONLY the Intel Wireless-AC 3165 (8086:3165) to/from the
+  Binds / restores ONLY an Intel Wireless-AC 3165 (8086:3165) or AC 3168
+  (8086:24FB) to/from the
   nekodrop register-proxy driver, for the iwm backend's --hw-probe calibration.
 
 .DESCRIPTION
@@ -43,10 +44,8 @@ $logFile = Join-Path $state 'iwm-bind.log'
 $infName = 'winawdl_regproxy.inf'
 # Only this card. Full VEN+DEV match; SUBSYS/REV are accepted but not required
 # (OEMs ship the 3165 under several subsystem IDs).
-$targetVen = '8086'
-$targetDev = '3165'
-$hardwareId = "PCI\VEN_$targetVen&DEV_$targetDev"
-$cardIdRegex = '^PCI\\VEN_8086&DEV_3165(&|\\|$)'
+# The AC 3168 enumerates as DEV_24FB (same 7000-series iwm family).
+$cardIdRegex = '^PCI\\VEN_8086&DEV_(3165|24FB)(&|\\|$)'
 
 # ------------------------------------------------------------- pure helpers
 # Kept free of PnP/driver-store calls so -SelfTest can exercise them offline.
@@ -80,7 +79,11 @@ if ($SelfTest) {
   Check (Test-IwmInstanceId 'PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\4&3E9B490&0&00E2') 'full 3165 instance id accepted'
   Check (Test-IwmInstanceId 'PCI\VEN_8086&DEV_3165\5&1234') 'short 3165 instance id accepted'
   Check (-not (Test-IwmInstanceId 'PCI\VEN_8086&DEV_43F0&SUBSYS_00008086')) 'AX201 (43F0) rejected'
-  Check (-not (Test-IwmInstanceId 'PCI\VEN_8086&DEV_3168&SUBSYS_40108086')) 'sibling 3168 rejected'
+  Check (Test-IwmInstanceId 'PCI\VEN_8086&DEV_24FB&SUBSYS_21108086&REV_10\4&1A2B3C4D&0&00E4') 'AC 3168 (24FB) instance id accepted'
+  Check (-not (Test-IwmInstanceId 'PCI\VEN_8086&DEV_24FD&SUBSYS_00108086')) '8265 (24FD) rejected'
+  Check (-not (Test-IwmInstanceId 'PCI\VEN_8086&DEV_3168&SUBSYS_40108086')) 'bogus DEV_3168 rejected'
+  Check (-not (Test-IwmInstanceId 'PCI\VEN_8086&DEV_31651&SUBSYS_40108086')) '5-digit lookalike rejected'
+  Check ((Get-HardwareId 'PCI\VEN_8086&DEV_24FB&SUBSYS_21108086&REV_10\4&1A2B') -eq 'PCI\VEN_8086&DEV_24FB') '3168 hardware id strips SUBSYS'
   Check (-not (Test-IwmInstanceId 'USB\VID_8086&PID_3165')) 'USB lookalike rejected'
   Check (-not (Test-IwmInstanceId '')) 'empty id rejected'
   Check ((Get-HardwareId 'PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\4&3E9B490') -eq 'PCI\VEN_8086&DEV_3165') 'hardware id strips SUBSYS'
@@ -176,7 +179,7 @@ public static extern bool UpdateDriverForPlugAndPlayDevicesW(System.IntPtr hwnd,
 }
 function Show-Card {
   param($Card)
-  if (-not $Card) { Write-Log 'No present Intel AC 3165 (PCI\VEN_8086&DEV_3165) found.'; return }
+  if (-not $Card) { Write-Log 'No present Intel AC 3165 / AC 3168 (PCI\VEN_8086&DEV_3165 / DEV_24FB) found.'; return }
   $inf = Get-DeviceInf $Card.InstanceId
   $svc = Get-DeviceService $Card.InstanceId
   $problem = (Get-PnpDeviceProperty -InstanceId $Card.InstanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data
@@ -212,7 +215,8 @@ switch ($Action) {
   }
 
   'Bind' {
-    if (-not $card) { throw 'No present Intel AC 3165 found; nothing to bind.' }
+    if (-not $card) { throw 'No present Intel AC 3165 / AC 3168 found; nothing to bind.' }
+    $hardwareId = Get-HardwareId $card.InstanceId
     $inf = Get-DeviceInf $card.InstanceId
     $svc = Get-DeviceService $card.InstanceId
     if ((Test-ProxyByContent $inf) -or $svc -eq 'WUDFRd') {
@@ -239,8 +243,8 @@ switch ($Action) {
       throw 'Register-proxy INF not in the driver store. Run the nekodrop installer once first (it signs and adds winawdl_regproxy.inf).'
     }
     $text = Get-Content -LiteralPath $proxyInf -Raw -ErrorAction SilentlyContinue
-    if ($text -notmatch '(?i)PCI\\VEN_8086&DEV_3165') {
-      throw "$proxyInf does not list PCI\VEN_8086&DEV_3165; rebuild the driver package from this branch first."
+    if ($text -notmatch ('(?i)' + [regex]::Escape($hardwareId) + '(?![0-9A-F])')) {
+      throw "$proxyInf does not list $hardwareId; rebuild the driver package from this branch first."
     }
     Write-Log 'WARNING: binding drops Wi-Fi on this PC (card leaves the NDIS stack). Use cable/USB tethering.'
     $reboot = Invoke-ForceBind $hardwareId $proxyInf
@@ -255,7 +259,7 @@ switch ($Action) {
       throw 'No saved vendor driver; nothing to restore. (Was -Bind ever run?)'
     }
     $s = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-    if (-not $card) { throw 'No present Intel AC 3165 found; cannot restore.' }
+    if (-not $card) { throw 'No present Intel AC 3165 / AC 3168 found; cannot restore.' }
     if ($card.InstanceId -ne $s.InstanceId) {
       throw "card mismatch: saved $($s.InstanceId), present $($card.InstanceId). Refusing to bind a foreign driver."
     }
