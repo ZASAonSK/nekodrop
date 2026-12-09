@@ -550,6 +550,77 @@ int main() {
           "dma: page_pa returns scattered physical frames for RBD tables");
   }
 
+  // --- Staged-ucode / full-init payload regressions ---
+  {
+    std::vector<uint8_t> rb(4096, 0);
+    uint8_t *p = rb.data();
+    p[0] = 16; // len_n_flags
+    p[4] = iwm::cmd::kReplyError; p[5] = 0; p[6] = 3; p[7] = 0x80;
+    p[8] = 0;  // error_type = UNKNOWN_CMD
+    p[12] = iwm::cmd::kPhyContextCmd; // cmd_id
+    iwm::cmd::CmdResponse r;
+    check(iwm::cmd::find_response(rb.data(), rb.size(),
+                                  iwm::cmd::kPhyContextCmd, 9, 3, r) &&
+              r.firmware_error && r.error_type == 0 &&
+              r.error_cmd_id == iwm::cmd::kPhyContextCmd &&
+              r.status == 0xFFFFFFFEu,
+          "cmd: REPLY_ERROR is detected instead of being read as a status");
+  }
+  {
+    uint8_t bt[iwm::cmd::kBtConfigBytes] = {};
+    iwm::cmd::build_bt_config_cmd(bt);
+    check(bt[0] == 1 && bt[4] == ((1u << 2) | (1u << 4)),
+          "cmd: BT_CONFIG uses NW mode + SYNC2SCO/HIGH_BAND_RET");
+    uint8_t pc[iwm::cmd::kPhyConfigBytes] = {};
+    iwm::cmd::build_phy_cfg_cmd(pc, 0x00330018, 0x008c15fb, 0);
+    check(pc[0] == 0x18 && pc[3] == 0x33 && pc[4] == 0xfb && pc[7] == 0x8c,
+          "cmd: PHY_CONFIG carries PHY_SKU + per-ucode calib triggers");
+    uint8_t sf[iwm::cmd::kSfCfgBytes] = {};
+    iwm::cmd::build_sf_cfg_cmd(sf, 3);
+    check(sf[0] == 3 && sf[4] == 0x00 && sf[5] == 0x10 &&
+              sf[12] == 0x40 && sf[13] == 0x42,
+          "cmd: SF_CONFIG INIT_OFF payload has watermark + aging timers");
+    uint8_t scd[iwm::cmd::kScdQueueCfgBytes] = {};
+    iwm::cmd::build_scd_queue_cfg_cmd(scd, 15, 2, 1, 0, 8, false);
+    check(scd[1] == 2 && scd[3] == 15 && scd[4] == 1 && scd[6] == 1 &&
+              scd[7] == 64,
+          "cmd: SCD_QUEUE_CFG enables monitor queue 15");
+    uint8_t aux[iwm::cmd::kAddStaCmdBytes] = {};
+    iwm::cmd::AddStaParams p;
+    p.sta_id = 1; p.mac_id = 4; p.station_type = 4; p.sta_type_api = false;
+    const uint8_t zero[6] = {};
+    p.addr = zero;
+    iwm::cmd::build_add_sta_cmd_ex(aux, sizeof(aux), p);
+    check(aux[16] == 1 && aux[4] == 4 && aux[35] == 0 &&
+              aux[40] == 0x00 && aux[41] == 0x80,
+          "cmd: AUX station uses v7 layout (no station_type byte)");
+  }
+  {
+    // Synthetic firmware with the TLVs the staged init sequence consumes.
+    std::vector<uint8_t> b(88, 0);
+    b[4] = 0x49; b[5] = 0x57; b[6] = 0x4C; b[7] = 0x0A; // "IWL\n"
+    auto tlv = [&](uint32_t type, const std::vector<uint8_t> &v) {
+      const size_t off = b.size();
+      b.resize(off + 8 + v.size(), 0);
+      b[off] = type & 0xFF; b[off + 4] = v.size() & 0xFF;
+      std::memcpy(b.data() + off + 8, v.data(), v.size());
+    };
+    std::vector<uint8_t> phy{0x18, 0x00, 0x33, 0x00};
+    tlv(static_cast<uint32_t>(iwm::UcodeTlv::PhySku), phy);
+    std::vector<uint8_t> api{0, 0, 0, 0, 0, 0, 0, 0x10};
+    tlv(static_cast<uint32_t>(iwm::UcodeTlv::ApiChangesSet), api);
+    std::vector<uint8_t> capa{0, 0, 0, 0, 0x00, 0x10, 0x05, 0x03};
+    tlv(static_cast<uint32_t>(iwm::UcodeTlv::EnabledCapabilities), capa);
+    std::vector<uint8_t> cal{1, 0, 0, 0, 0xfb, 0x15, 0x8c, 0, 0, 0, 0, 0};
+    tlv(static_cast<uint32_t>(iwm::UcodeTlv::DefCalib), cal);
+    iwm::FwImage img;
+    std::string e;
+    check(iwm::parse_firmware(b, img, e) && img.phy_config == 0x00330018 &&
+              img.api_flags == 0x10000000 && img.capa_flags[0] == 0x03051000 &&
+              img.default_calib[1].flow_trigger == 0x008c15fb,
+          "fw: parse PHY_SKU/API/CAPA/DEF_CALIB for staged init");
+  }
+
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;
 }

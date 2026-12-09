@@ -294,7 +294,7 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     const uint32_t status =
         channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
-    if (status == 0xFFFFFFFFu) {
+    if (status > 1u) {
       log_line("cmd-test: FAILED: " + cerr);
       char ci[16]; std::snprintf(ci, sizeof(ci), "%08X", access.read32(iwm::regs::CSR_INT));
       log_line(std::string("cmd-test: CSR_INT=0x") + ci);
@@ -311,16 +311,16 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     // command payloads, not just the trivial TX_ANT one.
     uint8_t phy[iwm::cmd::kPhyContextBytes] = {};
     iwm::cmd::build_phy_context_cmd(phy, 6); // AWDL channel 6 (2.4 GHz)
-    // itlwm sends PHY_CONTEXT with flags=0 (no IWM_CMD_WANT_RESP): the
-    // firmware does not send a generic reply, so do NOT wait for one.
+    // Wait for the reply so a REPLY_ERROR (INIT ucode rejecting this command)
+    // is visible instead of being mistaken for success.
     const uint32_t phy_status =
-        channel.send(0x08, 0, phy, sizeof(phy), false,
+        channel.send(iwm::cmd::kPhyContextCmd, 0, phy, sizeof(phy), true,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
-    if (phy_status == 0xFFFFFFFFu) {
+    if (phy_status > 1u) {
       log_line("cmd-test: PHY_CONTEXT FAILED: " + cerr);
       return 1;
     }
-    log_line("cmd-test: PHY_CONTEXT sent (fire-and-forget, no reply expected)");
+    log_line("cmd-test: PHY_CONTEXT reply status=" + std::to_string(phy_status));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     // MAC_CONTEXT (0x28): listener MAC, promiscuous filters. Also flags=0.
@@ -328,13 +328,13 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     const uint8_t test_addr[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
     iwm::cmd::build_mac_context_cmd(macctx, test_addr);
     const uint32_t mac_status =
-        channel.send(0x28, 0, macctx, sizeof(macctx), false,
+        channel.send(iwm::cmd::kMacContextCmd, 0, macctx, sizeof(macctx), true,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
-    if (mac_status == 0xFFFFFFFFu) {
+    if (mac_status > 1u) {
       log_line("cmd-test: MAC_CONTEXT FAILED: " + cerr);
       return 1;
     }
-    log_line("cmd-test: MAC_CONTEXT sent (listener, promiscuous)");
+    log_line("cmd-test: MAC_CONTEXT reply status=" + std::to_string(mac_status));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     // BINDING (0x2b): bind PHY(0) + MAC(0). Context commands are fire-and-

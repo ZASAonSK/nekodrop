@@ -51,11 +51,18 @@ enum class UcodeTlv : uint32_t {
   SecureSecRt = 24,
   SecureSecInit = 25,
   NumOfCpu = 27,
+  ApiChangesSet = 29,
   EnabledCapabilities = 30,
   Paging = 32,
   SecRtUsniffer = 34,
   FwVersion = 36,
+  CmdVersions = 48,
 };
+
+// UCODE_API bits we actually consume (itlwm if_iwmreg.h).
+constexpr uint32_t kUcodeApiStaType = 1u << 30;
+// UCODE_CAPA bits used while choosing legacy vs DQA queues.
+constexpr uint32_t kUcodeCapaDqa = 1u << 12;
 
 // Version word bit fields (IWM_UCODE_MAJOR/MINOR/API/SERIAL).
 struct FwVersion {
@@ -71,12 +78,23 @@ struct FwTlv {
   const uint8_t *payload = nullptr;
 };
 
+struct CalibConfig {
+  uint32_t flow_trigger = 0;
+  uint32_t event_trigger = 0;
+};
+
 struct FwImage {
   std::vector<uint8_t> bytes;   // owns the buffer; TLV pointers point into it
   std::string human;            // human_readable description
   FwVersion version{};
   uint32_t build = 0;
   std::vector<FwTlv> tlvs;
+  // Parsed TLVs needed by the init sequence. Values are raw little-endian
+  // decoded, matching itlwm's iwm_read_firmware().
+  uint32_t phy_config = 0;                    // UCODE_TLV_PHY_SKU
+  uint32_t api_flags = 0;                     // API_CHANGES_SET index 0
+  uint32_t capa_flags[2] = {0, 0};            // ENABLED_CAPABILITIES indexes
+  CalibConfig default_calib[4];               // DEF_CALIB, indexed by ucode type
 
   bool valid() const { return !bytes.empty(); }
   size_t tlv_count() const { return tlvs.size(); }
@@ -136,7 +154,37 @@ inline bool parse_firmware(const std::vector<uint8_t> &buffer, FwImage &out,
     const uint32_t length = rd32(out.bytes.data() + off + 4);
     off += 8;
     if (length > out.bytes.size() - off) break; // truncated; stop
-    out.tlvs.push_back({type, length, out.bytes.data() + off});
+    const uint8_t *tlv = out.bytes.data() + off;
+    out.tlvs.push_back({type, length, tlv});
+    auto le32 = [&](size_t p) -> uint32_t {
+      return length >= p + 4 ? rd32(tlv + p) : 0;
+    };
+    switch (static_cast<UcodeTlv>(type)) {
+    case UcodeTlv::PhySku:
+      if (length >= 4) out.phy_config = le32(0);
+      break;
+    case UcodeTlv::ApiChangesSet:
+      // struct iwm_ucode_api { api_index, api_flags }; we only need index 0.
+      if (length >= 8 && le32(0) == 0) out.api_flags = le32(4);
+      break;
+    case UcodeTlv::EnabledCapabilities: {
+      const uint32_t idx = length >= 4 ? le32(0) : 0;
+      if (length >= 8 && idx < 2) out.capa_flags[idx] = le32(4);
+      break;
+    }
+    case UcodeTlv::DefCalib:
+      // struct iwm_tlv_calib_data { ucode_type, flow_trigger, event_trigger }.
+      if (length >= 12) {
+        const uint32_t type_idx = le32(0);
+        if (type_idx < 4) {
+          out.default_calib[type_idx].flow_trigger = le32(4);
+          out.default_calib[type_idx].event_trigger = le32(8);
+        }
+      }
+      break;
+    default:
+      break;
+    }
     const size_t step = roundup4(length);
     if (step > out.bytes.size() - off) break;   // missing tail padding
     off += step;

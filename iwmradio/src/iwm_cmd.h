@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -45,6 +46,28 @@ constexpr size_t kCmdHeaderBytes = 4;
 constexpr size_t kMaxPayload = 4096 - 4 - kCmdHeaderBytes; // itlwm IWM_MAX_CMD_PAYLOAD_SIZE
 constexpr unsigned kCmdQueue = 9;                          // IWM_CMD_QUEUE (non-DQA)
 constexpr size_t kCmdQueueEntries = 256;                   // command queue TFD slots
+
+// Host command IDs used by the INIT/runtime and monitor setup sequences
+// (itlwm if_iwmreg.h). Keeping them here avoids magic numbers in the session.
+constexpr uint8_t kCmdAlive = 0x01;
+constexpr uint8_t kReplyError = 0x02;
+constexpr uint8_t kInitCompleteNotif = 0x04;
+constexpr uint8_t kPhyContextCmd = 0x08;
+constexpr uint8_t kAddSta = 0x18;
+constexpr uint8_t kScdQueueCfg = 0x1d;
+constexpr uint8_t kMacContextCmd = 0x28;
+constexpr uint8_t kBindingContextCmd = 0x2b;
+constexpr uint8_t kTimeQuotaCmd = 0x2c;
+constexpr uint8_t kPhyConfigCmd = 0x6a;
+constexpr uint8_t kPowerTableCmd = 0x77;
+constexpr uint8_t kMacPowerTable = 0xa9;
+constexpr uint8_t kTxAntConfigCmd = 0x98;
+constexpr uint8_t kBtConfig = 0x9b;
+constexpr uint8_t kMcastFilterCmd = 0xd0;
+constexpr uint8_t kSfCfgCmd = 0xd1;
+constexpr uint8_t kBeaconFilterCmd = 0xd2;
+constexpr uint8_t kReplyRxMpduCmd = 0xc1;
+
 // TX scheduler byte-count table (struct iwm_agn_scd_bc_tbl): 256 + 64 u16 per
 // queue. SCD_DRAM_BASE_ADDR points here; the uCode will NOT process a TFD
 // whose tfd_offset[cur] is zero. iwm_update_sched() writes this before kicking.
@@ -127,6 +150,9 @@ struct CmdResponse {
   uint32_t status = 0;
   const uint8_t *payload = nullptr;
   size_t payload_len = 0;
+  bool firmware_error = false; // REPLY_ERROR (0x02) for this command slot
+  uint32_t error_type = 0;
+  uint8_t error_cmd_id = 0;
 };
 
 inline uint32_t rd32le(const uint8_t *p) {
@@ -161,6 +187,23 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
     // its idx/qid (qid may have bit 7 set = reply-from-firmware). Requiring the
     // opcode avoids mistaking the ALIVE notification (code 0x01) for a reply.
     const bool qid_ok = (qid & 0x7F) == want_qid || (qid & 0x7F) == 0;
+    if (idx == want_idx && qid_ok && code == kReplyError) {
+      // struct iwm_error_resp: error_type, cmd_id, reserved, bad_cmd_seq_num,
+      // error_service, timestamp. error_type=0 means UNKNOWN_CMD (typically the
+      // INIT ucode rejecting a REGULAR-only command such as PHY_CONTEXT).
+      out.found = true;
+      out.firmware_error = true;
+      out.code = code;
+      out.flags = flags;
+      out.idx = idx;
+      out.qid = qid;
+      out.payload = payload;
+      out.payload_len = payload_len;
+      out.error_type = payload_len >= 4 ? rd32le(payload) : 0;
+      out.error_cmd_id = payload_len >= 5 ? payload[4] : 0;
+      out.status = out.error_type;
+      return true;
+    }
     if (code == want_code && idx == want_idx && qid_ok) {
       out.found = true;
       out.code = code;
@@ -201,12 +244,13 @@ inline size_t count_rx_packets(const dma::DmaSegment &buffers, size_t rb_count) 
 //   [28] acquisition_data [32] dsp_cfg_flags
 constexpr size_t kPhyContextBytes = 36;
 inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel,
-                                  uint8_t tx_ant = 0x3, uint8_t rx_ant = 0x3) {
+                                  uint8_t tx_ant = 0x3, uint8_t rx_ant = 0x3,
+                                  uint8_t id = 0) {
   std::memset(out, 0, kPhyContextBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
-  w32(0, 0);   // id_and_color = id 0, color 0
+  w32(0, id);  // id_and_color = PHY id, color 0
   w32(4, 1);   // action = FW_CTXT_ACTION_ADD
   w32(8, 0);   // apply_time = immediate
   w32(12, 0);  // tx_param_color
@@ -220,22 +264,23 @@ inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel
   w32(32, 0);  // dsp_cfg_flags
 }
 
-// struct iwm_mac_ctx_cmd (API v1), monitor/listener flavour, 132 bytes:
-//   hdr(16) addr(16) rates/filters(24) qos_flags(4) ac[5]*8(40) union(32)
+// struct iwm_mac_ctx_cmd (API v1), monitor/listener flavour, 140 bytes:
+//   hdr(16) addr(16) rates/filters(24) qos_flags(4) ac[5]*8(40) union(44)
 // monitor path (itlwm iwm_mac_ctxt_cmd_common early-return + monitor filters):
 //   mac_type=LISTENER(2), tsf_id=0, bssid=broadcast, filter=promisc|ctrl|grp|
 //   beacon|probe_req|crc32, rates/qos/ac/union all zero.
-constexpr size_t kMacContextBytes = 132;
+constexpr size_t kMacContextBytes = 140;
 inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
-                                  const uint8_t addr[6]) {
+                                  const uint8_t addr[6], uint32_t action = 1,
+                                  bool associated = false) {
   std::memset(out, 0, kMacContextBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
-  w32(0, 0);   // id_and_color = 0
-  w32(4, 1);   // action = ADD
-  w32(8, 2);   // mac_type = IWM_FW_MAC_TYPE_LISTENER
-  w32(12, 0);  // tsf_id = TSF_A
+  w32(0, 0);      // id_and_color = MAC(0,0)
+  w32(4, action); // ADD/MODIFY/REMOVE
+  w32(8, 2);      // mac_type = IWM_FW_MAC_TYPE_LISTENER
+  w32(12, 0);     // tsf_id = TSF_A
   if (addr) std::memcpy(out + 16, addr, 6);   // node_addr @16, reserved @22
   std::memset(out + 24, 0xFF, 6);             // bssid @24 = broadcast, reserved @30
   // filter_flags @52: cck_rates@32 ofdm@36 protection@40 cck_short@44
@@ -243,19 +288,20 @@ inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
   constexpr uint32_t kFilter =
       (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 11) | (1u << 12);
   w32(52, kFilter);
+  (void)associated; // monitor path leaves the union zero regardless of assoc
 }
 
 // struct iwm_binding_cmd_v1, 24 bytes: id_and_color, action, macs[3], phy.
 // macs[0]=MAC(0,0)=0, macs[1..2]=INVALID, phy=PHY(0,0)=0. lmac_id omitted in
 // v1 (used when CDB is not supported, which is the 3165 case).
 constexpr size_t kBindingCmdBytes = 24;
-inline void build_binding_cmd(uint8_t out[kBindingCmdBytes]) {
+inline void build_binding_cmd(uint8_t out[kBindingCmdBytes], uint32_t action = 1) {
   std::memset(out, 0, kBindingCmdBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
   w32(0, 0);           // id_and_color = PHY(0,0)
-  w32(4, 1);           // action = ADD
+  w32(4, action);      // ADD/MODIFY/REMOVE
   w32(8, 0);           // macs[0] = MAC(0,0)
   w32(12, 0xFFFFFFFFu); // macs[1] = INVALID
   w32(16, 0xFFFFFFFFu); // macs[2] = INVALID
@@ -268,9 +314,21 @@ inline void build_binding_cmd(uint8_t out[kBindingCmdBytes]) {
 //   addr = broadcast, tfd_queue_msk = 1 << IWM_AUX_QUEUE(15).
 // This station is what makes the uCode deliver RX frames to the host in
 // monitor mode; without it only ALIVE/notifications arrive.
-constexpr size_t kAddStaCmdBytes = 48;
-inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
-  std::memset(out, 0, kAddStaCmdBytes);
+constexpr size_t kAddStaCmdBytes = 48; // v10; v7 is 44 bytes (no station_type)
+struct AddStaParams {
+  uint8_t sta_id = 2;        // IWM_MONITOR_STA_ID
+  uint32_t mac_id = 0;       // MAC(0,0) for monitor; 4 for AUX
+  uint8_t station_type = 1;  // IWM_STA_GENERAL_PURPOSE
+  uint32_t queue_mask = 1u << 15;
+  bool sta_type_api = false; // UCODE_API_STA_TYPE -> v10 layout
+  const uint8_t *addr = nullptr; // nullptr = broadcast (etheranyaddr)
+};
+
+inline void build_add_sta_cmd_ex(uint8_t *out, size_t cap,
+                                 const AddStaParams &p) {
+  const size_t n = p.sta_type_api ? kAddStaCmdBytes : kAddStaCmdBytes - 4;
+  if (cap < n) return;
+  std::memset(out, 0, n);
   auto w16 = [&](size_t off, uint16_t v) {
     out[off] = static_cast<uint8_t>(v);
     out[off + 1] = static_cast<uint8_t>(v >> 8);
@@ -281,13 +339,98 @@ inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
   out[0] = 0;                             // add_modify = ADD
   out[1] = 0;                             // awake_acs
   w16(2, 0xFFFF);                         // tid_disable_tx = all (no BA)
-  w32(4, 0);                              // mac_id_n_color = MAC(0,0)
-  std::memset(out + 8, 0xFF, 6);          // addr = broadcast (etheranyaddr)
-  out[17] = 2;                            // sta_id = IWM_MONITOR_STA_ID
-  out[18] = 0;                            // modify_mask
-  // station_flags / station_flags_msk left 0: no aggregation in monitor.
-  out[35] = 1;                            // station_type = IWM_STA_GENERAL_PURPOSE
-  w32(40, 1u << 15);                      // tfd_queue_msk = 1 << IWM_AUX_QUEUE
+  w32(4, p.mac_id);                       // mac_id_n_color
+  if (p.addr) std::memcpy(out + 8, p.addr, 6);
+  else std::memset(out + 8, 0xFF, 6);     // broadcast (etheranyaddr)
+  out[16] = p.sta_id;
+  out[17] = 0;                            // modify_mask = 0 for ADD
+  // itlwm sets the FAT/MIMO masks even for monitor stations.
+  w32(24, (3u << 26) | (3u << 28));       // station_flags_msk
+  if (p.sta_type_api) out[35] = p.station_type; // v10 only
+  w32(40, p.queue_mask);                  // tfd_queue_msk (same offset in v7/v10)
+}
+
+inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
+  build_add_sta_cmd_ex(out, kAddStaCmdBytes, AddStaParams{});
+}
+
+// struct iwm_bt_coex_cmd, 8 bytes (IWM_BT_CONFIG 0x9b).
+constexpr size_t kBtConfigBytes = 8;
+inline void build_bt_config_cmd(uint8_t out[kBtConfigBytes]) {
+  std::memset(out, 0, kBtConfigBytes);
+  out[0] = 0x01;        // IWM_BT_COEX_NW
+  out[4] = (1u << 2) | (1u << 4); // SYNC2SCO | HIGH_BAND_RET
+}
+
+// struct iwm_phy_cfg_cmd, 12 bytes (IWM_PHY_CONFIGURATION_CMD 0x6a).
+constexpr size_t kPhyConfigBytes = 12;
+inline void build_phy_cfg_cmd(uint8_t out[kPhyConfigBytes], uint32_t phy_cfg,
+                              uint32_t flow_trigger, uint32_t event_trigger) {
+  std::memset(out, 0, kPhyConfigBytes);
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w32(0, phy_cfg);
+  w32(4, flow_trigger);
+  w32(8, event_trigger);
+}
+
+// struct iwm_sf_cfg_cmd, 92 bytes (IWM_REPLY_SF_CFG_CMD 0xd1).
+constexpr size_t kSfCfgBytes = 92;
+inline void build_sf_cfg_cmd(uint8_t out[kSfCfgBytes], uint32_t state,
+                             bool full_on_timeouts = false) {
+  std::memset(out, 0, kSfCfgBytes);
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w32(0, state);
+  w32(4, 4096);  // watermark[LONG_DELAY_ON] = SCAN
+  w32(8, 8192);  // watermark[FULL_ON] = MIMO2 (or LEGACY 4096; both valid)
+  static const uint32_t kDef[5][2] = {
+      {160, 400}, {160, 400}, {160, 400}, {160, 400}, {160, 400}};
+  static const uint32_t kFull[5][2] = {
+      {320, 2016}, {320, 2016}, {2016, 10016}, {320, 2016}, {320, 2016}};
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      w32(12 + (i * 2 + j) * 4, 1000000); // long_delay_timeouts
+      const uint32_t v = full_on_timeouts ? kFull[i][j] : kDef[i][j];
+      w32(52 + (i * 2 + j) * 4, v);        // full_on_timeouts
+    }
+  }
+}
+
+// struct iwm_scd_txq_cfg_cmd, 12 bytes (IWM_SCD_QUEUE_CFG 0x1d).
+constexpr size_t kScdQueueCfgBytes = 12;
+inline void build_scd_queue_cfg_cmd(uint8_t out[kScdQueueCfgBytes], uint8_t qid,
+                                    uint8_t sta_id, uint8_t fifo, uint16_t ssn,
+                                    uint8_t tid, bool aggregate) {
+  std::memset(out, 0, kScdQueueCfgBytes);
+  out[0] = 0;                 // token
+  out[1] = sta_id;
+  out[2] = tid;
+  out[3] = qid;
+  out[4] = 1;                 // enable
+  out[5] = aggregate ? 1 : 0;
+  out[6] = fifo;
+  out[7] = 64;                // IWM_FRAME_LIMIT
+  out[8] = static_cast<uint8_t>(ssn);
+  out[9] = static_cast<uint8_t>(ssn >> 8);
+}
+
+// struct iwm_mcast_filter_cmd, 12 bytes with no address list.
+constexpr size_t kMcastFilterBytes = 12;
+inline void build_mcast_filter_cmd(uint8_t out[kMcastFilterBytes],
+                                   const uint8_t addr[6]) {
+  std::memset(out, 0, kMcastFilterBytes);
+  out[0] = 1; // filter_own
+  out[3] = 1; // pass_all
+  if (addr) std::memcpy(out + 4, addr, 6);
+}
+
+// struct iwm_device_power_cmd, 4 bytes; monitor leaves power save disabled.
+constexpr size_t kPowerTableBytes = 4;
+inline void build_power_table_cmd(uint8_t out[kPowerTableBytes]) {
+  std::memset(out, 0, kPowerTableBytes);
 }
 
 // Diagnostic: dump the RX status and the first bytes of each receive buffer
@@ -408,6 +551,16 @@ class CommandChannel {
           CmdResponse resp;
           if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
                             dma::kDmaPageBytes, code, kCmdQueue, idx, resp)) {
+            if (resp.firmware_error) {
+              char eb[96];
+              std::snprintf(eb, sizeof(eb),
+                            "cmd: firmware REPLY_ERROR for slot %u: type=0x%X cmd=0x%02X",
+                            unsigned(idx), resp.error_type, resp.error_cmd_id);
+              error = eb;
+              // Distinguish a firmware rejection from a missing reply.
+              status = 0xFFFFFFFEu;
+              return true;
+            }
             status = resp.status;
             return true;
           }

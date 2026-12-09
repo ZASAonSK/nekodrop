@@ -106,6 +106,7 @@ constexpr uint32_t HBUS_TARG_WRPTR     = HBUS_BASE + 0x060;
 constexpr uint32_t RFH_Q0_FRBDCB_WIDX_TRG = 0x1C80;
 // APMG peripheral registers (PRPH_BASE=0, APMG_BASE=0x3000).
 constexpr uint32_t APMG_CLK_EN_REG        = 0x3004;
+constexpr uint32_t APMG_CLK_DIS_REG       = 0x3008;
 constexpr uint32_t APMG_CLK_VAL_DMA_CLK_RQT = 0x00000200;
 constexpr uint32_t APMG_PCIDEV_STT_REG    = 0x3010;
 constexpr uint32_t APMG_PCIDEV_STT_L1_ACT_DIS = 0x00000800;

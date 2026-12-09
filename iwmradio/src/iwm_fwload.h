@@ -117,6 +117,12 @@ inline void write_mem_nolock(HwAccess &hw, uint32_t addr,
     hw.write32(regs::HBUS_TARG_MEM_WDAT, data ? data[i] : 0u);
 }
 
+// itlwm enum iwm_ucode_type: INIT and REGULAR images live in the same firmware
+// container but are loaded in two separate hardware starts. Loading both at
+// once leaves the card in the INIT image, which accepts only a tiny command
+// set (PHY_CONTEXT is rejected with REPLY_ERROR/UNKNOWN_CMD).
+enum class UcodeType { Regular = 0, Init = 1, All = 2 };
+
 struct Result {
   enum Stage { Idle, ApmDone, FwLoaded, Alive, Ready, Failed } stage = Idle;
   bool ok() const { return stage == Ready; }
@@ -359,136 +365,221 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
   return true;
 }
 
-// Top-level staged bring-up. `scratch` must be a locked, mapped DMA buffer of
-// at least FH_MEM_TB_MAX_LENGTH bytes supplied by the caller (AWE pool).
-inline Result bring_up(HwAccess &hw, const FwImage &image,
-                       const dma::DmaBuf &scratch,
-                       const RxAliveRing *rx_ring = nullptr,
-                       uint64_t cmd_ring_pa = 0) {
-  using namespace regs;
-  Result r;
-  std::string &error = r.error;
-
-  // 1. Quiesce: ack all interrupts, stop master.
-  hw.write32(CSR_INT, 0xFFFFFFFF);
-  hw.clear_bits(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
-  r.log.add("init: CSR_INT acked, master stopped");
-  sleep_us(50);
-
-  // 2. iwm_start_hw: NIC_READY handshake, then a full SW reset before apm.
-  // The 3165 real-card dump started with HW_IF_CONFIG=0x00800000 (NIC_READY
-  // bit clear); itlwm's prepare_card_hw asserts it and waits before reset.
-  if (!prepare_card_hw(hw, r.log)) {
-    error = "prepare_card_hw: NIC_READY timeout";
-    r.stage = Result::Failed; return r;
-  }
-  hw.write32(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-  sleep_us(5000);
-  r.log.add("hw: CSR_RESET SW_RESET issued");
-
-  // 3. apm_init -> MAC_CLOCK_READY.
-  if (!apm_init(hw, r.log, error)) { r.stage = Result::Failed; return r; }
-  r.stage = Result::ApmDone;
-
-  // 2b. iwm_nic_tx_init: program the command queue's TFD ring base (CBBC)
-  // before firmware upload, exactly where itlwm sets it inside iwm_nic_init.
-  if (cmd_ring_pa) {
-    hw.write32(regs::FH_MEM_CBBC_QUEUE(9),
-               static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu));
-    r.log.add("nic: command queue 9 CBBC=0x" +
-              [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
-                    static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
-  }
-
-  // 3. start_fw preamble: ack, clear rfkill handshake, enable fwload IRQ.
-  hw.write32(CSR_INT, 0xFFFFFFFF);
-  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
-  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_DRV_GP1_CMD_BLOCKED);
-  hw.write32(CSR_INT, 0xFFFFFFFF);
-  hw.write32(CSR_INT_MASK, CSR_INT_BIT_FH_TX); // iwm_enable_fwload_interrupt (non-MSIX)
-  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
-  r.log.add("start_fw: rfkill bits cleared, fwload interrupt enabled");
-
-  // 4. Upload SEC_RT / SEC_INIT. Each TLV payload starts with a 4-byte device
-  // load offset (fws_devoff); the rest is the section data.
+// Upload exactly one ucode image (INIT or REGULAR). Both images share the same
+// destination addresses in this firmware container, but the card may only run
+// one at a time; itlwm starts hardware once per image.
+inline bool upload_ucode(HwAccess &hw, const FwImage &image, UcodeType type,
+                         const dma::DmaBuf &scratch, BringUpLog &log,
+                         std::string &error) {
   size_t uploaded = 0;
   for (const auto &t : image.tlvs) {
-    const bool is_section =
-        t.type == static_cast<uint32_t>(UcodeTlv::SecRt) ||
-        t.type == static_cast<uint32_t>(UcodeTlv::SecInit);
-    if (!is_section || t.length < 4 || t.payload == nullptr) continue;
+    const bool sec_rt = t.type == static_cast<uint32_t>(UcodeTlv::SecRt);
+    const bool sec_init = t.type == static_cast<uint32_t>(UcodeTlv::SecInit);
+    if (!sec_rt && !sec_init) continue;
+    if (type == UcodeType::Init && !sec_init) continue;
+    if (type == UcodeType::Regular && !sec_rt) continue;
+    if (t.length < 4 || t.payload == nullptr) continue;
     uint32_t dst = 0;
     std::memcpy(&dst, t.payload, 4);
     const uint8_t *body = reinterpret_cast<const uint8_t *>(t.payload) + 4;
     const size_t body_len = t.length - 4;
-    r.log.add(std::string("fw: ") + (t.type == static_cast<uint32_t>(UcodeTlv::SecRt) ? "SEC_RT" : "SEC_INIT") +
-              " devoff=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", dst); return std::string(b); }() +
-              " bytes=" + std::to_string(body_len));
-    // Sections may be larger than the scratch run: upload_section() splits
-    // them into scratch-sized chunks, exactly as iwm_firmware_load_sect() does.
-    if (!upload_section(hw, body, body_len, dst, scratch, r.log, error)) {
-      r.stage = Result::Failed; return r;
-    }
+    log.add(std::string("fw: ") + (sec_rt ? "SEC_RT" : "SEC_INIT") +
+            " devoff=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", dst); return std::string(b); }() +
+            " bytes=" + std::to_string(body_len));
+    if (!upload_section(hw, body, body_len, dst, scratch, log, error))
+      return false;
     uploaded += body_len;
   }
-  if (!uploaded) { error = "no SEC_RT/SEC_INIT section uploaded"; r.stage = Result::Failed; return r; }
+  if (!uploaded) {
+    error = type == UcodeType::Init ? "no SEC_INIT section uploaded"
+                                    : "no SEC_RT/SEC_INIT section uploaded";
+    return false;
+  }
+  return true;
+}
+
+// iwm_start_hw: NIC_READY handshake, full SW reset, then apm_init. Called
+// once for the INIT image and again after iwm_stop_device for the REGULAR
+// image (itlwm iwm_init_hw does exactly this).
+inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
+                     uint64_t cmd_ring_pa = 0) {
+  using namespace regs;
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.clear_bits(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+  log.add("init: CSR_INT acked, master stopped");
+  sleep_us(50);
+  if (!prepare_card_hw(hw, log)) {
+    error = "prepare_card_hw: NIC_READY timeout";
+    return false;
+  }
+  hw.write32(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+  sleep_us(5000);
+  log.add("hw: CSR_RESET SW_RESET issued");
+  if (!apm_init(hw, log, error)) return false;
+  if (cmd_ring_pa) {
+    hw.write32(FH_MEM_CBBC_QUEUE(9),
+               static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu));
+    log.add("nic: command queue 9 CBBC=0x" +
+            [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
+                  static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
+  }
+  return true;
+}
+
+// iwm_stop_device (minimal): quiesce DMA/SCD, drop the bus-master clock and
+// reset the embedded processor so the next iwm_start_hw boots the other image
+// from a clean state.
+inline void stop_device(HwAccess &hw, BringUpLog &log) {
+  using namespace regs;
+  hw.write32(CSR_INT_MASK, 0);
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  if (nic_lock(hw)) {
+    write_prph(hw, SCD_TXFACT, 0);
+    for (unsigned ch = 0; ch < FH_TCSR_CHNL_NUM; ++ch)
+      hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(ch), 0);
+    nic_unlock(hw);
+  }
+  hw.write32(FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+  if (nic_lock(hw)) {
+    write_prph(hw, APMG_CLK_DIS_REG, APMG_CLK_VAL_DMA_CLK_RQT);
+    nic_unlock(hw);
+    sleep_us(5);
+  }
+  hw.clear_bits(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+  hw.write32(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+  sleep_us(5000);
+  log.add("hw: stop_device issued (DMA off, processor reset)");
+}
+
+// Configure an AC TX queue with only PRPH/SRAM writes (itlwm
+// iwm_enable_ac_txq). Used for the AUX queue before adding the aux station.
+inline void enable_ac_txq(HwAccess &hw, uint32_t sched_base, unsigned qid,
+                          unsigned fifo, BringUpLog &log) {
+  using namespace regs;
+  if (!nic_lock(hw)) return;
+  hw.write32(HBUS_TARG_WRPTR, (qid << 8) | 0);
+  write_prph(hw, SCD_QUEUE_STATUS_BITS(qid),
+             (0u << SCD_QUEUE_STTS_POS_ACTIVE) |
+             (1u << SCD_QUEUE_STTS_POS_SCD_ACT_EN));
+  clear_bits_prph(hw, SCD_AGGR_SEL, (1u << qid));
+  write_prph(hw, SCD_QUEUE_RDPTR(qid), 0);
+  write_mem_nolock(hw, sched_base + SCD_CONTEXT_QUEUE_OFFSET(qid), nullptr, 1);
+  const uint32_t ctx2 =
+      ((SCD_FRAME_LIMIT << SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) & SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
+      ((SCD_FRAME_LIMIT << SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) & SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK);
+  write_mem_nolock(hw, sched_base + SCD_CONTEXT_QUEUE_OFFSET(qid) + 4, &ctx2, 1);
+  write_prph(hw, SCD_QUEUE_STATUS_BITS(qid),
+             (1u << SCD_QUEUE_STTS_POS_ACTIVE) |
+             (fifo << SCD_QUEUE_STTS_POS_TXF) |
+             (1u << SCD_QUEUE_STTS_POS_WSL) |
+             SCD_QUEUE_STTS_MSK);
+  nic_unlock(hw);
+  log.add("post: AC queue " + std::to_string(qid) + " enabled (fifo=" +
+          std::to_string(fifo) + ")");
+}
+
+// Load one ucode image and wait for its ALIVE notification. start_hw() must
+// have been called immediately before (except when continuing after an already
+// started card, which is never done here).
+inline Result load_ucode_wait_alive(HwAccess &hw, const FwImage &image,
+                                    UcodeType type,
+                                    const dma::DmaBuf &scratch,
+                                    const RxAliveRing *rx_ring,
+                                    BringUpLog &log, std::string &error) {
+  using namespace regs;
+  Result r;
+  error = r.error;
+
+  // iwm_start_fw preamble: clear rfkill/CMD_BLOCKED handshake, enable the
+  // firmware-load interrupt (FH_TX only) while the image is copied.
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_DRV_GP1_CMD_BLOCKED);
+  hw.write32(CSR_INT, 0xFFFFFFFF);
+  hw.write32(CSR_INT_MASK, CSR_INT_BIT_FH_TX);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+  hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+  log.add("start_fw: rfkill bits cleared, fwload interrupt enabled");
+
+  if (!upload_ucode(hw, image, type, scratch, log, error)) {
+    r.stage = Result::Failed; return r;
+  }
   r.stage = Result::FwLoaded;
 
-  // 5. iwm_enable_interrupts: after upload, switch from the fwload-only mask
-  // (CSR_INT_BIT_FH_TX) to the full INI_SET_MASK which includes ALIVE (bit 0).
-  // Without this the ALIVE cause stays masked and CSR_INT never shows it.
+  // iwm_enable_interrupts: the ALIVE cause is masked out during fwload.
   hw.write8(CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
   hw.write32(CSR_INT, 0xFFFFFFFF);
   hw.write32(CSR_INT_MASK, CSR_INI_SET_MASK);
-  r.log.add("fw: interrupts enabled (CSR_INT_MASK=0x" +
-            [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", CSR_INI_SET_MASK); return std::string(b); }() + ")");
+  log.add("fw: interrupts enabled (CSR_INT_MASK=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", CSR_INI_SET_MASK); return std::string(b); }() + ")");
 
-  // 5b. Arm the RX ring so the uCode's IWM_ALIVE notification has a buffer to
-  // land in. Without this the ALIVE bit still fires but the response packet
-  // has nowhere to go and the shared-SRAM read below returns garbage.
-  if (rx_ring && rx_ring->ready()) arm_rx_ring(hw, *rx_ring, r.log);
-  else r.log.add("rx: no RX ring supplied; ALIVE response cannot be parsed");
+  if (rx_ring && rx_ring->ready()) arm_rx_ring(hw, *rx_ring, log);
+  else log.add("rx: no RX ring supplied; ALIVE response cannot be parsed");
 
-  // 6. Release reset: the ucode boots and drives MAC_CLOCK_READY/ALIVE.
   hw.write32(CSR_RESET, 0);
-  r.log.add("fw: CSR_RESET released (ucode start)");
+  log.add("fw: CSR_RESET released (ucode start)");
   sleep_us(1000);
 
-  // 6. Wait for ALIVE interrupt bit (uCode writes alive response to SRAM).
   bool alive = false;
   for (unsigned i = 0; i < 50000; ++i) {
     if (hw.read32(CSR_INT) & CSR_INT_BIT_ALIVE) { alive = true; break; }
     if ((i % 1000) == 0) sleep_us(10);
   }
   char gp[16]; std::snprintf(gp, sizeof(gp), "%08X", hw.read32(CSR_GP_CNTRL));
-  r.log.add(std::string("alive: CSR_INT=0x") + [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", hw.read32(CSR_INT)); return std::string(b); }() +
-            " CSR_GP_CNTRL=0x" + gp);
-  if (!alive) { error = "ALIVE interrupt timeout after firmware load"; r.stage = Result::Failed; return r; }
+  log.add(std::string("alive: CSR_INT=0x") + [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", hw.read32(CSR_INT)); return std::string(b); }() +
+          " CSR_GP_CNTRL=0x" + gp);
+  if (!alive) {
+    error = "ALIVE interrupt timeout after firmware load";
+    r.stage = Result::Failed; return r;
+  }
   r.stage = Result::Alive;
 
-  // 7. Ready = parse the alive response. The uCode posts it as an RX packet,
-  // so give the DMA a few polls to land it, then scan the RX buffers.
   hw::AliveInfo ai;
   if (rx_ring && rx_ring->ready()) {
     bool got = false;
     for (unsigned p = 0; p < 200 && !got; ++p) {
-      got = read_alive_packet(*rx_ring, ai, error, r.log);
+      got = read_alive_packet(*rx_ring, ai, error, log);
       if (!got) sleep_us(500);
     }
-    if (!got) { r.stage = Result::Alive; return r; } // ALIVE bit came, packet not parsed
+    if (!got) { r.stage = Result::Alive; return r; }
   } else {
-    // Legacy path (offline selftest): the caller supplies a shared SRAM mirror.
     uint8_t raw[44] = {};
     if (!hw.read_sram(regs::ALIVE_OFF, raw, sizeof(raw))) {
-      error = "cannot read alive response from SRAM window"; r.stage = Result::Failed; return r;
+      error = "cannot read alive response from SRAM window";
+      r.stage = Result::Failed; return r;
     }
-    if (!hw::parse_alive(raw, sizeof(raw), ai, error)) { r.stage = Result::Failed; return r; }
+    if (!hw::parse_alive(raw, sizeof(raw), ai, error)) {
+      r.stage = Result::Failed; return r;
+    }
   }
   r.sched_base = ai.scd_base_ptr;
-  r.log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
-            std::to_string(ai.api_minor) + " scd=0x" +
-            [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", ai.scd_base_ptr); return std::string(b); }());
+  log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
+          std::to_string(ai.api_minor) + " scd=0x" +
+          [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", ai.scd_base_ptr); return std::string(b); }());
   r.stage = Result::Ready;
+  return r;
+}
+
+// Top-level staged bring-up. `scratch` must be a locked, mapped DMA buffer of
+// at least FH_MEM_TB_MAX_LENGTH bytes supplied by the caller (AWE pool).
+// `type` selects INIT (stage 1), REGULAR (stage 2) or both (legacy one-shot).
+inline Result bring_up(HwAccess &hw, const FwImage &image,
+                       const dma::DmaBuf &scratch,
+                       const RxAliveRing *rx_ring = nullptr,
+                       uint64_t cmd_ring_pa = 0,
+                       UcodeType type = UcodeType::All) {
+  Result r;
+  BringUpLog &log = r.log;
+  if (!start_hw(hw, log, r.error, cmd_ring_pa)) {
+    r.stage = Result::Failed;
+    return r;
+  }
+  r.stage = Result::ApmDone;
+  Result loaded = load_ucode_wait_alive(hw, image, type, scratch, rx_ring,
+                                        log, r.error);
+  r.stage = loaded.stage;
+  r.sched_base = loaded.sched_base;
+  r.error = loaded.error;
   return r;
 }
 

@@ -123,20 +123,28 @@ class IwmRadioSession {
     const DmaSegment *cmd_ring_seg = seg("cmd-ring");
     uint64_t cmd_ring_pa = cmd_ring_seg && cmd_ring_seg->mapped() ? cmd_ring_seg->pa : 0;
 
-    fwload::Result r = fwload::bring_up(_access, _image, _scratch, &_rx, cmd_ring_pa);
+    // Stage 1: load the INIT ucode. itlwm always starts hardware once with
+    // INIT, runs a short calibration command sequence, then stops/restarts and
+    // loads the REGULAR (runtime) ucode. Uploading both images in one shot left
+    // the card in INIT state: it accepted TX_ANT but rejected PHY_CONTEXT with
+    // REPLY_ERROR/UNKNOWN_CMD, so no 802.11 frames ever reached the RX ring.
+    fwload::Result r = fwload::bring_up(_access, _image, _scratch, &_rx,
+                                        cmd_ring_pa, fwload::UcodeType::Init);
     for (const auto &line : r.log.lines) L(line);
-    if (!r.ok()) { error = "bring_up: " + r.error; L("session: " + error); return false; }
-    L("session: ALIVE/READY ok");
+    if (!r.ok()) { error = "INIT bring_up: " + r.error; L(error); return false; }
+    L("INIT ucode ALIVE/READY ok");
 
     DmaBuf sched = seg_buf("sched");
     fwload::BringUpLog plog;
     if (!fwload::post_alive(_access, r.sched_base, sched, plog, error)) {
       for (const auto &line : plog.lines) L(line);
-      L("session: post_alive failed: " + error); return false;
+      L("INIT post_alive failed: " + error); return false;
     }
-    L("session: post_alive ok");
+    for (const auto &line : plog.lines) L(line);
+    L("INIT post_alive ok");
 
-    // Host command channel: verified TX_ANT round-trip + monitor contexts.
+    // Host command channel (queue 9). The TFD ring base was programmed by
+    // start_hw(); program_base() reasserts it after each hardware reset.
     const DmaSegment *cmd_slots = seg("cmd-slots");
     const DmaSegment *sched_seg = seg("sched");
     if (!cmd_ring_seg || !cmd_slots || !sched_seg) {
@@ -149,30 +157,117 @@ class IwmRadioSession {
                                        &cmd_slots->phys_pages));
     _cmd->program_base();
 
+    // iwm_run_init_mvm_ucode: BT config -> SF off -> TX antennas -> PHY config.
+    const bool sta_type_api = (_image.api_flags & kUcodeApiStaType) != 0;
     const uint8_t ant[4] = {0x03, 0, 0, 0};
-    uint32_t st = _cmd->send(0x98, 0, ant, sizeof(ant), true,
-                             *_rx.buffers, _rx.rb_count, error);
-    if (st == 0xFFFFFFFFu) { L("session: TX_ANT command failed: " + error); return false; }
-    L("session: TX_ANT ok");
+    if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "INIT TX_ANT", error)) return false;
+    uint8_t bt[cmd::kBtConfigBytes] = {};
+    cmd::build_bt_config_cmd(bt);
+    if (!send_checked(cmd::kBtConfig, bt, sizeof(bt), "INIT BT_CONFIG", error)) return false;
+    uint8_t sf[cmd::kSfCfgBytes] = {};
+    cmd::build_sf_cfg_cmd(sf, 3 /* IWM_SF_INIT_OFF */);
+    if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "INIT SF_CONFIG", error)) return false;
+    uint8_t phy_cfg[cmd::kPhyConfigBytes] = {};
+    cmd::build_phy_cfg_cmd(phy_cfg, _image.phy_config,
+                           _image.default_calib[1].flow_trigger,
+                           _image.default_calib[1].event_trigger);
+    if (!send_checked(cmd::kPhyConfigCmd, phy_cfg, sizeof(phy_cfg), "INIT PHY_CONFIG", error)) return false;
+    // itlwm sleeps 2s for INIT_COMPLETE/CALIB_COMPLETE notifications.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // Monitor contexts (fire-and-forget on this firmware).
-    std::vector<uint8_t> phy(cmd::kPhyContextBytes, 0);
-    cmd::build_phy_context_cmd(phy.data(), channel);
-    _cmd->send(0x08, 0, phy.data(), phy.size(), false, *_rx.buffers, _rx.rb_count, error);
+    // Stage 2: stop the INIT image, restart hardware, load the REGULAR ucode.
+    fwload::BringUpLog stop_log;
+    fwload::stop_device(_access, stop_log);
+    for (const auto &line : stop_log.lines) L(line);
+    fwload::BringUpLog rt_log;
+    if (!fwload::start_hw(_access, rt_log, error, cmd_ring_pa)) {
+      for (const auto &line : rt_log.lines) L(line);
+      L("REGULAR start_hw failed: " + error); return false;
+    }
+    fwload::Result rr = fwload::load_ucode_wait_alive(
+        _access, _image, fwload::UcodeType::Regular, _scratch, &_rx,
+        rt_log, error);
+    for (const auto &line : rt_log.lines) L(line);
+    if (!rr.ok()) { error = "REGULAR bring_up: " + rr.error; L(error); return false; }
+    L("REGULAR ucode ALIVE/READY ok");
+
+    fwload::BringUpLog plog2;
+    if (!fwload::post_alive(_access, rr.sched_base, sched, plog2, error)) {
+      for (const auto &line : plog2.lines) L(line);
+      L("REGULAR post_alive failed: " + error); return false;
+    }
+    for (const auto &line : plog2.lines) L(line);
+    _cmd->program_base();
+
+    // Runtime init sequence: TX_ANT, PHY_CONFIG, BT_CONFIG.
+    if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "TX_ANT", error)) return false;
+    cmd::build_phy_cfg_cmd(phy_cfg, _image.phy_config,
+                           _image.default_calib[0].flow_trigger,
+                           _image.default_calib[0].event_trigger);
+    if (!send_checked(cmd::kPhyConfigCmd, phy_cfg, sizeof(phy_cfg), "PHY_CONFIG", error)) return false;
+    if (!send_checked(cmd::kBtConfig, bt, sizeof(bt), "BT_CONFIG", error)) return false;
+
+    // AUX station + AC queue, then the monitor inject queue. Without a station
+    // and an enabled queue the uCode has nowhere to route RX frames.
+    fwload::enable_ac_txq(_access, rr.sched_base, 15, 5 /* IWM_TX_FIFO_MCAST */, plog2);
+    for (const auto &line : plog2.lines) L(line);
+    uint8_t aux[cmd::kAddStaCmdBytes] = {};
+    cmd::AddStaParams auxp;
+    auxp.sta_id = 1;       // IWM_AUX_STA_ID
+    auxp.mac_id = 4;       // IWM_MAC_INDEX_AUX
+    auxp.station_type = 4; // IWM_STA_AUX_ACTIVITY
+    auxp.queue_mask = 1u << 15;
+    auxp.sta_type_api = sta_type_api;
+    const uint8_t zero_addr[6] = {};
+    auxp.addr = zero_addr;
+    cmd::build_add_sta_cmd_ex(aux, sizeof(aux), auxp);
+    if (!send_checked(cmd::kAddSta, aux, sta_type_api ? sizeof(aux) : sizeof(aux) - 4,
+                      "ADD_STA aux", error)) return false;
+    uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
+    cmd::build_scd_queue_cfg_cmd(scdq, 15, 2, 1 /* IWM_TX_FIFO_BE */, 0, 8, false);
+    if (!send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq),
+                      "SCD_QUEUE_CFG monitor", error)) return false;
+
+    // PHY contexts (3 on 7000-series), listener MAC, binding, monitor station.
+    for (uint8_t id = 0; id < 3; ++id) {
+      uint8_t phy[cmd::kPhyContextBytes] = {};
+      cmd::build_phy_context_cmd(phy.data(), channel, 0x3, 0x3, id);
+      if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
+                        "PHY_CONTEXT", error)) return false;
+    }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr);
-    _cmd->send(0x28, 0, mac.data(), mac.size(), false, *_rx.buffers, _rx.rb_count, error);
+    if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
+                      "MAC_CONTEXT ADD", error)) return false;
     std::vector<uint8_t> bind(cmd::kBindingCmdBytes, 0);
     cmd::build_binding_cmd(bind.data());
-    _cmd->send(0x2b, 0, bind.data(), bind.size(), false, *_rx.buffers, _rx.rb_count, error);
-
-    // ADD_STA (0x18) monitor/listener station: without this the uCode does not
-    // deliver 802.11 frames to the RX ring (only ALIVE/notifications arrive).
+    if (!send_checked(cmd::kBindingContextCmd, bind.data(), bind.size(),
+                      "BINDING_CONTEXT", error)) return false;
     std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
-    cmd::build_add_sta_cmd(sta.data());
-    _cmd->send(0x18, 0, sta.data(), sta.size(), false, *_rx.buffers, _rx.rb_count, error);
-    L("session: ADD_STA monitor station sent");
-    L("session: monitor contexts set on channel " + std::to_string(channel));
+    cmd::build_add_sta_cmd_ex(sta.data(), sta.size(),
+                              cmd::AddStaParams{2, 0, 1, 1u << 15,
+                                                sta_type_api, nullptr});
+    if (!send_checked(cmd::kAddSta, sta.data(),
+                      sta_type_api ? sta.size() : sta.size() - 4,
+                      "ADD_STA monitor", error)) return false;
+
+    // iwm_run() follow-up for monitor: MAC MODIFY, SF full-on, multicast,
+    // device power. Beacon filtering/quotas are irrelevant to a pure listener.
+    cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr,
+                               2 /* MODIFY */, true);
+    if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
+                      "MAC_CONTEXT MODIFY", error)) return false;
+    cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true);
+    if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG FULL_ON", error)) return false;
+    uint8_t mcast[cmd::kMcastFilterBytes] = {};
+    cmd::build_mcast_filter_cmd(mcast, address ? address : kDefaultAddr);
+    if (!send_checked(cmd::kMcastFilterCmd, mcast, sizeof(mcast),
+                      "MCAST_FILTER", error)) return false;
+    uint8_t pwr[cmd::kPowerTableBytes] = {};
+    cmd::build_power_table_cmd(pwr);
+    if (!send_checked(cmd::kPowerTableCmd, pwr, sizeof(pwr),
+                      "POWER_TABLE", error)) return false;
+    L("monitor contexts set on channel " + std::to_string(channel));
 
     _channel = channel;
     _open = true;
@@ -301,6 +396,25 @@ class IwmRadioSession {
   static const uint8_t kDefaultAddr[6];
 
   void L(const std::string &s) const { if (_log) _log("session: " + s); }
+
+  // Send a host command and require a successful firmware reply. All 7000-series
+  // commands generate a reply packet (even those itlwm sends async), so waiting
+  // here also proves the command was accepted rather than merely DMA'd.
+  bool send_checked(uint8_t code, const uint8_t *payload, size_t len,
+                    const char *name, std::string &error) {
+    const uint32_t status = _cmd->send(code, 0, payload, len, true,
+                                       *_rx.buffers, _rx.rb_count, error);
+    // Most commands use a 0 status; REPLY_ADD_STA uses 1 (IWM_ADD_STA_SUCCESS).
+    // REPLY_ERROR is mapped to 0xFFFFFFFE by CommandChannel::send().
+    if (status == 0xFFFFFFFFu || status == 0xFFFFFFFEu || status > 1u) {
+      char b[16];
+      std::snprintf(b, sizeof(b), "0x%08X", status);
+      L(std::string(name) + " FAILED status=" + b + ": " + error);
+      return false;
+    }
+    L(std::string(name) + " ok");
+    return true;
+  }
 
   void build_layout() {
     _layout.segments.clear();

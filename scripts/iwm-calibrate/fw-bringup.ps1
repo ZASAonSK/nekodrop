@@ -1,8 +1,9 @@
 #requires -RunAsAdministrator
 # One-shot 3165 firmware bring-up: privilege precheck -> bind -> --fw-bringup
 # -> restore. Guarantees restore via try/finally. Logs to Desktop\iwm-fw.log.
-# By default also runs post_alive (SCD scheduler + DMA channels) after READY.
-param([switch]$NoPostAlive)
+# By default also runs post_alive (SCD scheduler + DMA channels) and --cmd-test
+# (host-command round-trip) after READY. Use -NoCmdTest / -NoPostAlive to skip.
+param([switch]$NoPostAlive, [switch]$NoCmdTest)
 $ErrorActionPreference = 'Stop'
 $root   = Split-Path -Parent $PSScriptRoot          # scripts/
 $bind   = Join-Path $root 'iwm-bind.ps1'
@@ -53,6 +54,23 @@ Say ''
 
 $bound = $false
 try {
+  # Cycle the card (disable/enable) before binding: a prior run can leave the
+  # uCode/DMA engine in an inconsistent state, which shows up as "first run's
+  # host commands work, second run's first command gets no reply". A full PnP
+  # re-enumeration clears residual state. Only touches the 3165.
+  Say '--- cycling 3165 (disable/enable) to clear residual state ---'
+  $iwmDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -match 'PCI\\VEN_8086&DEV_3165' } | Select-Object -First 1
+  if ($iwmDev) {
+    Disable-PnpDevice -InstanceId $iwmDev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Enable-PnpDevice -InstanceId $iwmDev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 4
+    Say '--- card cycled ---'
+  } else {
+    Say '[WARN] 3165 not found for cycling'
+  }
+
   Say '--- binding card to register proxy (Wi-Fi will drop; Ethernet is up) ---'
   & powershell -NoProfile -ExecutionPolicy Bypass -File $bind -Action Bind
   if ($LASTEXITCODE -ne 0) { throw 'bind failed (iwm-bind -Action Bind returned non-zero)' }
@@ -66,7 +84,11 @@ try {
 
   $extra = @()
   if (-not $NoPostAlive) { $extra += '--post-alive' }
-  Say ('--- running staged firmware bring-up (apm -> fwload -> alive' + $(if (-not $NoPostAlive) { ' -> post_alive' } else { '' }) + ') ---')
+  if (-not $NoCmdTest) { $extra += '--cmd-test' }
+  $stages = 'apm -> fwload -> alive'
+  if (-not $NoPostAlive) { $stages += ' -> post_alive' }
+  if (-not $NoCmdTest) { $stages += ' -> cmd_test' }
+  Say "--- running staged firmware bring-up ($stages) ---"
   if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
