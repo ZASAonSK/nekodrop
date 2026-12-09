@@ -293,7 +293,7 @@ public:
   // can reach Phase::Ready. Each piece can be overridden by the self-test to
   // simulate a failure path.
   void simulate_healthy_card(uint8_t api_major = 8, uint8_t api_minor = 0) {
-    _regs[regs::CSR_HW_REV] = 0x00000031; // plausible 7000-series revision
+    _regs[regs::CSR_HW_REV] = 0x00000210; // calibrated 3165 revision (real-card CSR dump, 2026-12-09)
     _regs[regs::CSR_GP_CNTRL] = regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY |
                                 regs::CSR_GP_CNTRL_REG_FLAG_INIT_DONE;
     _regs[regs::CSR_INT] = regs::CSR_INT_BIT_ALIVE;

@@ -140,7 +140,7 @@ int main() {
 
   // A dead card (no clock ready) must fail the handshake, not hang.
   iwm::hw::MemoryHwAccess dead(iwm::regs::kDevice3165);
-  dead.write32(iwm::regs::CSR_HW_REV, 0x31);
+  dead.write32(iwm::regs::CSR_HW_REV, 0x210);
   auto hs_dead = iwm::hw::wait_alive_ready(dead, iwm::regs::kDevice3165, 2);
   check(hs_dead.phase == iwm::hw::Phase::Failed, "dead card fails handshake");
   check(hs_dead.error.find("clock") != std::string::npos, "dead card reports clock timeout");
@@ -202,11 +202,32 @@ int main() {
   bool saw_hw_rev = false;
   for (const auto &s : dump)
     if (std::strcmp(s.name, "HW_REV") == 0 && s.offset == iwm::regs::CSR_HW_REV &&
-        s.value == 0x31)
+        s.value == 0x210)
       saw_hw_rev = true;
   check(saw_hw_rev, "CSR dump reads HW_REV at the corrected offset");
   check(iwm::probe::format_dump(dump).find("HW_REV") != std::string::npos,
         "CSR dump formats to readable text");
+
+  // --- Phase 5: lock in the real-card CSR dump captured on a 3165 ---
+  // These are the exact values read back through the register proxy on
+  // 2026-12-09. They calibrate the 7000-series offset map: any future edit
+  // that shifts an offset will make this golden sample fail in CI.
+  iwm::hw::MemoryHwAccess gold(iwm::regs::kDevice3165);
+  const struct { uint32_t off, val; } golden[] = {
+      {0x000, 0x00800000}, {0x004, 0x00000000}, {0x008, 0x00000000},
+      {0x00C, 0x00000000}, {0x010, 0x00000000}, {0x018, 0x00000000},
+      {0x020, 0x00000001}, {0x024, 0x080003D0}, {0x028, 0x00000210},
+      {0x02C, 0xD55555D5}, {0x034, 0xD55555D5}, {0x048, 0x00000000},
+      {0x054, 0x00000000}, {0x088, 0x00000000}, {0x094, 0x00000018},
+      {0x0A0, 0x00000000},
+  };
+  for (const auto &g : golden) gold.write32(g.off, g.val);
+  auto golden_dump = iwm::probe::dump_csr(gold);
+  bool golden_matches = golden_dump.size() == 16;
+  for (size_t i = 0; golden_matches && i < 16; ++i)
+    if (golden_dump[i].offset != golden[i].off || golden_dump[i].value != golden[i].val)
+      golden_matches = false;
+  check(golden_matches, "real-card CSR golden sample matches offset map");
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;

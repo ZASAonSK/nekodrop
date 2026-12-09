@@ -109,13 +109,15 @@ Next: nekodrop-radio-iwm.exe --hw-probe   (then -Restore).
 
 ```text
 [iwm-radio] hw-probe: opening register proxy (driver must be bound to the card)
-[iwm-radio] hw-probe: card vendor=0x00008086 device=0x00003165 BAR0 bytes=4096
+[iwm-radio] hw-probe: card vendor=0x00008086 device=0x00003165 BAR0 bytes=8192
 [iwm-radio] hw-probe: CSR register dump (calibration input):
-  HW_IF_CONFIG   [0x000] = 0x........
-  INT_COALESCING [0x004] = 0x........
-  INT            [0x008] = 0x........
+  HW_IF_CONFIG   [0x000] = 0x00800000
+  INT_COALESCING [0x004] = 0x00000000
+  INT            [0x008] = 0x00000000
   ... （共 16 行，直到 DRAM_INT_TBL）
 ```
+
+> 上面是 2026-12-09 在一台 3165 上的真实读数。BAR0 是 **8192 字节（0x2000）**，正好覆盖 FH 寄存器区（0x1000–0x2000）；这一点很关键——若只有 4096 字节，FH 映射会越界。
 
 几种**正常**情况，不用中断：
 
@@ -137,7 +139,48 @@ Next: nekodrop-radio-iwm.exe --hw-probe   (then -Restore).
 
 ---
 
-## 5. 还原网卡（务必执行）
+## 5. 校准结果（2026-12-09 实测，已通过）
+
+在一台 AC 3165（`PCI\VEN_8086&DEV_3165`）上抓到的真实 CSR dump，与 Phase 4 假定的 7000 系列寄存器表逐条核对，**16 个偏移全部命中合理值，校准通过**。这组值已作为 golden sample 写进 `iwmradio/tests/selftest.cpp`，以后任何人改动偏移表，CI 都会自动比对失败。
+
+```text
+card vendor=0x00008086 device=0x00003165 BAR0 bytes=8192
+HW_IF_CONFIG   [0x000] = 0x00800000
+INT_COALESCING [0x004] = 0x00000000
+INT            [0x008] = 0x00000000
+INT_MASK       [0x00C] = 0x00000000
+FH_INT_STATUS  [0x010] = 0x00000000
+GPIO_IN        [0x018] = 0x00000000
+RESET          [0x020] = 0x00000001
+GP_CNTRL       [0x024] = 0x080003D0
+HW_REV         [0x028] = 0x00000210
+EEPROM_REG     [0x02C] = 0xD55555D5
+OTP_GP_REG     [0x034] = 0xD55555D5
+GP_UCODE       [0x048] = 0x00000000
+UCODE_DRV_GP1  [0x054] = 0x00000000
+MBOX_SET       [0x088] = 0x00000000
+LED            [0x094] = 0x00000018
+DRAM_INT_TBL   [0x0A0] = 0x00000000
+```
+
+逐条核对要点：
+
+| 寄存器 | 实测 | 结论 |
+|---|---|---|
+| `HW_REV` @0x028 | `0x00000210` | 非 0、非全 F，是有效硅版本号；握手前的卡片在位检查可据此通过。 |
+| `HW_IF_CONFIG` @0x000 | `0x00800000` | 非零且合理。Stage 3 曾误把它当 0x048，而 0x048 (`GP_UCODE`) 实测为 0——**直接反证了偏移修正**。 |
+| `GP_CNTRL` @0x024 | `0x080003D0` | bit0 (MAC_CLOCK_READY)、bit2 (INIT_DONE) 为 0：固件尚未加载，属正常；`0x08000000` 是 RFKILL 状态位。握手要等固件起来后才满足 clock/init 条件。 |
+| `EEPROM_REG`/`OTP_GP_REG` | `0xD55555D5` | 两处一致的哨兵值，表示配置由片上 OTP 提供、不由主机读 EEPROM——3165 的典型表现。 |
+| `RESET` @0x020 | `0x00000001` | MASTER_DISABLED (0x4)/SW_RESET (0x800) 均为 0，总线主控可用，与 regproxy 能读 BAR0 一致。 |
+| `LED` @0x094 | `0x00000018` | 非零默认值，偏移合理。 |
+| `INT`/`INT_MASK`/`FH_INT_STATUS`/`DRAM_INT_TBL` | 0 | 固件未加载、中断全关、DRAM 表未建立——符合只读探测的预期。 |
+| `BAR0` | 8192 B | 覆盖 FH 区 0x1000–0x2000，DMA 规划所需寄存器全在范围内。 |
+
+**未覆盖的部分**：本次抓取因本机未授予「锁定内存页」(`SeLockMemoryPrivilege`) 权限，跳过了 SRAM alive 握手和 DMA 窗口测试（`DMA pool unavailable`）。CSR 偏移校准已完成；alive/ready 时序和 DMA 收发仍停留在离线镜像自检阶段，需在后续阶段授予该权限后单独校准。这不影响当前结论。
+
+---
+
+## 6. 还原网卡（务必执行）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\iwm-bind.ps1 -Action Restore
@@ -154,7 +197,7 @@ Wi-Fi 恢复。如果提示 Windows 请求重启，重启后再 `Status` 确认�
 
 ---
 
-## 6. 出错对照表
+## 7. 出错对照表
 
 | 现象 | 原因 / 处理 |
 |---|---|
@@ -169,7 +212,7 @@ Wi-Fi 恢复。如果提示 Windows 请求重启，重启后再 `Status` 确认�
 
 ---
 
-## 7. 安全说明
+## 8. 安全说明
 
 - `iwm-bind.ps1` 只接受 `PCI\VEN_8086&DEV_3165` 全 ID，会拒绝 AX201 (`43F0`)、3168 和 USB 仿冒 ID；还原时还会校验 InstanceId，不会把原厂驱动绑到别的卡上。
 - `--hw-probe` 是**只读**诊断：不启动 radio 管道、不发包。驱动会在进程退出时重放 close-ops 关掉 DMA。
