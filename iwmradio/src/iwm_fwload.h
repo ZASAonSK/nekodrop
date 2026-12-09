@@ -331,6 +331,9 @@ inline bool apm_init(HwAccess &hw, BringUpLog &log, std::string &error) {
   return true;
 }
 
+// CSR_FH_INT_TX_MASK: FH_INT_BIT_TX_CHNL1 | FH_INT_BIT_TX_CHNL0 (Linux csr.h).
+constexpr uint32_t kCsrFhIntTxMask = 0x00000003u;
+
 // Upload one firmware section (destination = fws_devoff, payload = the bytes
 // after the leading 4-byte offset word), chunked to 128 KiB. `scratch` is one
 // locked AWE page-backed buffer; its `pa` is reused for every chunk.
@@ -374,6 +377,9 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
       }
     }
 
+    // Ack a stale FH_TX cause so the wait below sees this chunk's completion.
+    hw.write32(CSR_INT, CSR_INT_BIT_FH_TX);
+    hw.write32(CSR_FH_INT_STATUS, kCsrFhIntTxMask);
     if (!nic_lock(hw)) { error = "nic_lock failed before fw chunk"; return false; }
     hw.write32(FH_TCSR_CHNL_TX_CONFIG_REG(FH_SRVC_CHNL),
                FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE);
@@ -404,6 +410,22 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
       error = "fw chunk timeout at dst=0x" + std::to_string(addr);
       return false;
     }
+    // TFDB_VALID clears when the FH has fetched the descriptor, not when the
+    // bytes are in SRAM. Linux (iwl_pcie_load_firmware_chunk) waits for the
+    // FH_TX interrupt cause ("ucode_write_complete") before the next chunk or
+    // before LMPM_CHICK is switched back; do the same by polling CSR_INT.
+    bool fh_tx = false;
+    for (unsigned i = 0; i < 200000; ++i) {
+      if (hw.read32(CSR_INT) & CSR_INT_BIT_FH_TX) { fh_tx = true; break; }
+      if ((i % 1000) == 0) sleep_us(10);
+    }
+    if (fh_tx) {
+      hw.write32(CSR_INT, CSR_INT_BIT_FH_TX);
+      hw.write32(CSR_FH_INT_STATUS, kCsrFhIntTxMask);
+    } else if (offset == 0) {
+      log.add("fw: WARNING no FH_TX completion for chunk at 0x" +
+              [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", addr); return std::string(b); }());
+    }
     log.add("fw: chunk dst=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", addr); return std::string(b); }() +
             " len=" + std::to_string(take) + " ok");
 
@@ -413,6 +435,51 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
     }
   }
   return true;
+}
+
+// Read back a few dwords at the start, middle and end of an uploaded section
+// through the HBUS memory window and compare them with the file. Diagnostic
+// only: it proves (or disproves) that the FH DMA put the image where the
+// ucode expects it, including the 0x40000 extended window on the AC 3168.
+inline void verify_section(HwAccess &hw, const uint8_t *data, size_t len,
+                           uint32_t dst, BringUpLog &log) {
+  using namespace regs;
+  if (len < 64) return;
+  const size_t probes[3] = {0, (len / 2) & ~static_cast<size_t>(3), (len - 16) & ~static_cast<size_t>(3)};
+  const bool extended = dst >= FW_MEM_EXTENDED_START && dst <= FW_MEM_EXTENDED_END;
+  if (extended && !set_bits_prph_locked(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE)) {
+    log.add("fw-verify: cannot open the extended window");
+    return;
+  }
+  unsigned bad = 0;
+  std::string first_bad;
+  if (nic_lock(hw)) {
+    for (size_t p : probes) {
+      hw.write32(HBUS_TARG_MEM_RADDR, dst + static_cast<uint32_t>(p));
+      for (size_t k = 0; k < 4; ++k) {
+        const uint32_t got = hw.read32(HBUS_TARG_MEM_RDAT);
+        uint32_t want = 0;
+        std::memcpy(&want, data + p + k * 4, 4);
+        if (got != want) {
+          if (!bad) {
+            char b[96];
+            std::snprintf(b, sizeof(b), " first at 0x%06X: card 0x%08X file 0x%08X",
+                          static_cast<unsigned>(dst + p + k * 4), got, want);
+            first_bad = b;
+          }
+          ++bad;
+        }
+      }
+    }
+    nic_unlock(hw);
+  } else {
+    log.add("fw-verify: nic_lock failed");
+  }
+  if (extended) clear_bits_prph_locked(hw, LMPM_CHICK, LMPM_CHICK_EXTENDED_ADDR_SPACE);
+  char b[96];
+  std::snprintf(b, sizeof(b), "fw-verify: devoff=0x%06X %s (%u/12 dwords differ)",
+                dst, bad ? "MISMATCH" : "ok", bad);
+  log.add(std::string(b) + first_bad);
 }
 
 // Linux iwl-fw-file.h: section offsets that mark a boundary, never SRAM.
@@ -465,6 +532,7 @@ inline bool upload_ucode(HwAccess &hw, const FwImage &image, UcodeType type,
             " bytes=" + std::to_string(body_len));
     if (!upload_section(hw, body, body_len, dst, scratch, log, error))
       return false;
+    verify_section(hw, body, body_len, dst, log);
     uploaded += body_len;
   }
   if (!uploaded) {
