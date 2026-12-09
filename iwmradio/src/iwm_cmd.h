@@ -344,9 +344,6 @@ class CommandChannel {
     update_sched(idx);
 
     const unsigned next = (_cur + 1) % kCmdQueueEntries;
-    // Ack stale interrupts before kicking so a fresh FH_TX/ALIVE cause is
-    // distinguishable from an old one (itlwm acks CSR_INT around commands).
-    _hw.write32(regs::CSR_INT, 0xFFFFFFFFu);
     if (!nic_lock(_hw)) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
     _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
@@ -357,10 +354,10 @@ class CommandChannel {
     _cur = next;
 
     if (!want_resp) return 0;
-    // Wait for the FH_TX interrupt (uCode consumed the command and posted a
-    // reply), then scan the RX buffers. Also scan opportunistically before
-    // the interrupt: some replies land without a fresh FH_TX cause.
-    for (unsigned p = 0; p < 4000; ++p) {
+    // Poll the RX buffers for a reply echoing (qid=9, idx). Do NOT ack
+    // CSR_INT here: the known-good bring-up path left it untouched and the
+    // reply-scan approach does not use interrupt causes at all.
+    for (unsigned p = 0; p < 2000; ++p) {
       for (size_t b = 0; b < rb_count; ++b) {
         CmdResponse resp;
         if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
@@ -368,7 +365,7 @@ class CommandChannel {
           return resp.status;
         }
       }
-      sleep_us(250);
+      sleep_us(500);
     }
     char cb[16];
     std::snprintf(cb, sizeof(cb), "%02X", code);

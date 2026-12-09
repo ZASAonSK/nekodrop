@@ -282,10 +282,9 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
 
     const uint8_t ant_payload[4] = {0x03, 0, 0, 0}; // valid TX antenna bitmask
     std::string cerr;
-    // Give the uCode a moment after ALIVE before the first command. send()
-    // re-acks stale IRQs and waits for the reply itself; do not retry with a
-    // new index here (that orphans the first reply and corrupts slot matching).
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // Known-good path: send once with no pre-delay and no CSR_INT ack; send()
+    // scans the RX buffers for the reply. Adding retries with new indices or
+    // acking CSR_INT here broke a previously working round-trip.
     const uint32_t status =
         channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
                      *rx_ring.buffers, rx_ring.rb_count, cerr);
