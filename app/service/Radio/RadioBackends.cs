@@ -25,7 +25,7 @@ public enum ChipKind
 {
     /// <summary>Intel 22000 / AX210 / Bz families: nekodrop-radio.exe (iwxradio, from ForbiddenItlwm).</summary>
     Iwx,
-    /// <summary>Intel 7000/iwm families (AC 3165/3168): nekodrop-radio-iwm.exe scaffold. Not hardware-ready.</summary>
+    /// <summary>Intel 7000/iwm families (AC 3165/3168): nekodrop-radio-iwm.exe, monitor/inject only.</summary>
     Iwm,
     /// <summary>Realtek RTL8852CE / RTL8852BE: winawdl's devourer radio, nekodrop-radio-rtl.exe. Monitor and inject only.</summary>
     Rtl8852,
