@@ -24,8 +24,13 @@ Say '=========================================================='
 Say ''
 
 # ---- 0. privilege precheck (must be in token; requires re-login to appear) ----
+# The privilege only needs to be PRESENT in the token (state enabled or disabled).
+# iwm_dma_pool.cpp's enable_lock_memory() calls LookupPrivilegeValue +
+# AdjustTokenPrivileges itself to enable it on demand, so a default-disabled
+# state after re-login is enough. Only a MISSING privilege (token never had it)
+# must stop us -- that means no re-login has happened yet.
 $priv = whoami /priv /fo csv 2>$null | Select-String -Pattern 'SeLockMemoryPrivilege'
-if (-not $priv -or $priv.Line -notmatch '已启用|Enabled') {
+if (-not $priv) {
   Say '[停止] 锁定内存页权限不在当前会话中。'
   Say ''
   Say '  请先注销并重新登录 Windows（重启也可以），'
@@ -34,7 +39,8 @@ if (-not $priv -or $priv.Line -notmatch '已启用|Enabled') {
   Say '  当前未做任何改动，网卡没有绑定。'
   exit 2
 }
-Say '[OK] 锁定内存页权限已生效。'
+Say "[OK] 锁定内存页权限在令牌中：$($priv.Line.Trim())"
+Say '     探测程序会在需要锁定内存时自动启用它。'
 
 if (-not $radio) {
   Say '[停止] 找不到 nekodrop-radio-iwm.exe。'
@@ -66,13 +72,28 @@ try {
   }
 
   # ---- 3. probe (stderr -> log) ----
+  # PS 5.1: under $ErrorActionPreference='Stop', merging a native exe's stderr
+  # via 2>&1 turns each line into a terminating ErrorRecord. The probe writes
+  # its whole report to stderr, so the merge aborted before Out-File ran.
+  # Redirect stderr straight to the file and relax the preference for the call.
   Say '--- 抓取 CSR + SRAM alive + DMA 校准日志 ---'
   if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
-  $err = & $radio 6 --hw-probe 2>&1
-  $err | Out-File -FilePath $log -Encoding utf8
-  $err | ForEach-Object { Say $_ }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $probeExit = -1
+  try {
+    & $radio 6 --hw-probe 2> $log
+    $probeExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if (Test-Path -LiteralPath $log) {
+    Get-Content -LiteralPath $log | ForEach-Object { Say $_ }
+  } else {
+    Say "[警告] 未生成日志文件，探测退出码=$probeExit"
+  }
   Say ''
-  Say "日志已保存：$log"
+  Say "日志已保存：$log  (探测退出码=$probeExit)"
 }
 catch {
   Say ''

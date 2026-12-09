@@ -192,7 +192,33 @@ DRAM_INT_TBL   [0x0A0] = 0x00000000
 | `INT`/`INT_MASK`/`FH_INT_STATUS`/`DRAM_INT_TBL` | 0 | 固件未加载、中断全关、DRAM 表未建立——符合只读探测的预期。 |
 | `BAR0` | 8192 B | 覆盖 FH 区 0x1000–0x2000，DMA 规划所需寄存器全在范围内。 |
 
-**未覆盖的部分**：本次抓取因本机未授予「锁定内存页」(`SeLockMemoryPrivilege`) 权限，跳过了 SRAM alive 握手和 DMA 窗口测试（`DMA pool unavailable`）。CSR 偏移校准已完成；alive/ready 时序和 DMA 收发仍停留在离线镜像自检阶段，需在后续阶段授予该权限后单独校准。这不影响当前结论。
+**未覆盖的部分**：首次抓取时本机未授予「锁定内存页」(`SeLockMemoryPrivilege`) 权限，跳过了 SRAM alive 握手和 DMA 窗口测试（`DMA pool unavailable`）。CSR 偏移校准已完成；alive/ready 时序和 DMA 收发仍停留在离线镜像自检阶段。
+
+### 5.2 带「锁定内存页」权限的复测（2026-12-09 晚，重启后）
+
+授予账号 `SeLockMemoryPrivilege` 并**重启使权限进入令牌**后，用「一键校准」脚本复测，拿到新的关键数据（此前几轮都因缺权限跳过）：
+
+```text
+[OK] 锁定内存页权限在令牌中："SeLockMemoryPrivilege","锁定内存页","已禁用"
+     （状态为「已禁用」即可：探测程序 enable_lock_memory() 会自行
+       LookupPrivilegeValue + AdjustTokenPrivileges 启用它）
+hw-probe: CSR register dump ...               # 16 个值与上表 golden sample 逐字节一致
+hw-probe: locked 266 pages, longest contiguous run=2
+hw-probe: ring mapping failed: no 8-page contiguous run below 4 GiB for tx-ring
+```
+
+结论：
+
+| 项 | 结果 | 意义 |
+|---|---|---|
+| 权限生效 | `locked 266 pages` | 重启确实把 `SeLockMemoryPrivilege` 写入了令牌；锁页路径已跑通，这是此前从未达到的。 |
+| CSR 偏移 | 16/16 与 golden sample 一致 | 二次真机复现，寄存器表稳定可靠。 |
+| 物理连续性 | `longest contiguous run=2` | **用户态 AWE (`AllocateUserPhysicalPages`) 拿到的页不保证物理连续**；TX ring 要求 8 页连续物理内存，本环境最长只有 2 页，映射失败。 |
+| SRAM alive | 未执行到 | `main.cpp` 把 `pool.map()` 失败当作致命错误直接 `return 1`，挡在了 alive 握手之前；且 `GP_CNTRL` 的 MAC_CLOCK_READY/INIT_DONE 均为 0（固件未加载），即便映射成功，握手也会在时钟等待处超时。 |
+
+**工程判断**：本机已拿到当前阶段可获取的全部数据。用户态 AWE 无法提供 8 页连续物理内存，意味着正式 DMA 收发必须改走内核态驱动（或把 TX ring 改为 scatter-gather / 多段布局），这不是校准脚本能解决的。因此 **3165 profile 继续保持 `Active:false`**，不提前激活。下一阶段的真正工作是固件加载 + 内核态/分段 DMA，属于独立的 bring-up 工程，而非再抓一次日志。
+
+> 复测中发现两处可修的小问题（本次已修脚本、C++ 待后续提交）：① 一键脚本的权限门禁原写死「必须已启用」，会误拦「已禁用但可自行启用」的正常情况，已放宽为「令牌中存在即可」；② PowerShell 5.1 在 `$ErrorActionPreference='Stop'` 下把探测程序写往 stderr 的报告经 `2>&1` 合并后当成终止错误，导致日志未落盘，已改为直接 `2> log` 重定向。
 
 ### 5.1 启动参数回归检查（add-wifi-card 技能要求）
 

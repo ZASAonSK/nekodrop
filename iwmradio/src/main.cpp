@@ -124,8 +124,16 @@ int run_hw_probe() {
   log_line("hw-probe: locked " + std::to_string(pool.pages_locked()) +
            " pages, longest contiguous run=" + std::to_string(pool.longest_run()));
   if (!pool.map(layout, error)) {
-    log_line("hw-probe: ring mapping failed: " + error);
-    return 1;
+    // A user-mode AWE pool does not guarantee physically contiguous pages;
+    // a 7000-series TX ring wants 8 adjacent sub-4 GiB frames and a typical
+    // desktop cannot supply them. This is an environment limit, not a probe
+    // failure: the CSR dump above is complete and no hardware was touched.
+    // Treat it like an unavailable pool -- degrade gracefully, exit 0.
+    log_line("hw-probe: ring mapping unavailable (" + error + ")");
+    log_line("hw-probe: skipping SRAM alive handshake; CSR dump above is complete");
+    log_line("hw-probe: note: user-mode AWE cannot promise contiguous physical "
+             "pages; a real TX ring needs kernel DMA or a scatter-gather layout");
+    return 0;
   }
   log_line("hw-probe: ring layout:\n" + layout.describe());
 
