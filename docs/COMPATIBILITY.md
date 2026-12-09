@@ -36,7 +36,7 @@ nekodrop drives the Wi-Fi chip directly from user mode so Windows can speak Appl
 | Intel Wi-Fi 6E AX211 (Bz, Lunar Lake CNVi) | `A840` (subsystem `009x`) | linux-firmware `bz-b0-gf-a0-100` + PNVM, MLD | Concurrent & On-Demand | 🧪 Experimental, since v2.8.7 ([#383](../../../issues/383)) |
 | **Intel Wi-Fi 7 BE201** (`bz`, CNVi) | `A840` | linux-firmware `bz-b0-fm-c0-100` (PNVM embedded), MLD | Concurrent (experimental) & On-Demand | 🧪 **Built-in, experimental; AirDrop works both ways with an iPhone and a Mac on one tested PC** (about 2–4 MB/s sending, up to about 8 MB/s receiving; no A-MPDU on the MLD path yet; Concurrent joins the Wi-Fi first and brings the AWDL listener up after it, but a reconnect restarts the firmware (about 13 to 25 s without Wi-Fi or AirDrop), and a large iPhone-to-PC file stalls while connected; [BE200.md](BE200.md)). BE211 (WH radio) shares the ID and is refused |
 | Legacy Intel 9260 (`2526`) / 8th–9th gen 9560 (`9DF0`/`A370`) | `2526` `9DF0` `A370` | `iwm` legacy FH DMA | — | ❌ Not supported (`hal_iwm` has no AWDL) |
-| Intel Wireless-AC 3165 (iwm scaffold, Stage 2) | `3165` | `iwm` scaffold, no firmware/queues | — | 🚧 A radio daemon skeleton and service entry exist, but the profile is `Active: false` and the daemon refuses to drive hardware; untested |
+| Intel Wireless-AC 3165 (iwm scaffold, Phase 4) | `3165` | `iwm` scaffold: firmware parse + CSR alive/ready + FH DMA planning, all on a memory mirror | — | 🚧 Daemon skeleton, service entry, firmware container parser, CSR handshake and DMA doorbell plans are in place and pass offline self-test; profile stays `Active: false`, daemon refuses to drive hardware, real-TX/RX untested |
 
 ---
 

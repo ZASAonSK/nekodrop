@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Minimal PCI BAR0 / FH-register map for the Intel 7000-series (3165/3168).
+/* PCI BAR0 / FH-register map for the Intel 7000-series (3165/3168/7265).
  *
- * Values mirror itlwm's if_iwmreg.h. Stage 3 uses the identity/CSR and
- * FH-control offsets to probe a card and lay out the (still unimplemented)
- * DMA queues; nothing here touches hardware unless a real IwmPciDevice is
- * opened, which the scaffold never does.
+ * Values mirror itlwm's if_iwmreg.h (commit 96ff71e) verbatim. Stage 3 used
+ * a handful of iwx/AX200 (22000-series) offsets by mistake -- e.g. it had
+ * CSR_HW_IF_CONFIG_REG=0x048 and CSR_INT=0x0C0. On 7000-series those are
+ * CSR_GP_UCODE_REG and CSR_INT_STAT respectively. Phase 4 corrects them.
+ *
+ * These are constants only: nothing here touches hardware. A real device
+ * port uses them through HwAccess (iwm_hw.h), which the scaffold never
+ * opens against a physical card.
  */
 #pragma once
 
@@ -18,48 +22,135 @@ constexpr uint16_t kDevice3165 = 0x3165;
 constexpr uint16_t kDevice3168 = 0x3168;
 constexpr uint16_t kDevice7265 = 0x7265;
 
-// CSR (BAR0) registers.
-constexpr uint32_t CSR_HW_IF_CONFIG_REG = 0x00048;
-constexpr uint32_t CSR_HW_REV_REG = 0x00060;
-constexpr uint32_t CSR_INT_COALESCING = 0x00064;
-constexpr uint32_t CSR_INT = 0x000C0;
-constexpr uint32_t CSR_INT_MASK = 0x000C4;
-constexpr uint32_t CSR_FH_INT_STATUS = 0x000C8;
-constexpr uint32_t CSR_INT_STAT = 0x000D0;
-constexpr uint32_t CSR_GPIO_IN = 0x000D4;
-constexpr uint32_t CSR_RESET = 0x000E0;
-constexpr uint32_t CSR_LED_REG = 0x000E8;
-constexpr uint32_t CSR_DRAM_INIT_TBL_PTR = 0x00100;
+// ---- CSR (BAR0) registers -- 7000-series offsets (IWM_CSR_*) ----
+constexpr uint32_t CSR_HW_IF_CONFIG_REG = 0x000;   // hardware interface config
+constexpr uint32_t CSR_INT_COALESCING   = 0x004;   // interrupt coalescing, 32-us units
+constexpr uint32_t CSR_INT              = 0x008;   // host interrupt status / ack
+constexpr uint32_t CSR_INT_MASK         = 0x00C;   // host interrupt enable
+constexpr uint32_t CSR_FH_INT_STATUS    = 0x010;   // bus-master interrupt status
+constexpr uint32_t CSR_GPIO_IN          = 0x018;   // external chip pins
+constexpr uint32_t CSR_RESET            = 0x020;   // bus-master enable, NMI, etc.
+constexpr uint32_t CSR_GP_CNTRL         = 0x024;   // RFKILL / MAC clock / access
+constexpr uint32_t CSR_HW_REV           = 0x028;   // silicon revision
+constexpr uint32_t CSR_EEPROM_REG       = 0x02C;
+constexpr uint32_t CSR_OTP_GP_REG       = 0x034;
+constexpr uint32_t CSR_GP_UCODE_REG     = 0x048;   // (Stage 3 called this HW_IF_CONFIG)
+constexpr uint32_t CSR_UCODE_DRV_GP1    = 0x054;
+constexpr uint32_t CSR_MBOX_SET_REG     = 0x088;   // driver -> uCode mailbox
+constexpr uint32_t CSR_LED_REG          = 0x094;
+constexpr uint32_t CSR_DRAM_INT_TBL_REG = 0x0A0;   // DRAM interrupt table (alive anchor)
 
-// Host interface / firmware alive. Alive and ready are written by the card
-// into shared memory (not a single CSR), these addresses are the anchors.
-constexpr uint32_t IWM_ALIVE_TIMESTAMP = 0x0000;
-constexpr uint32_t FH_MEM_EE_CHICKEN = 0x02334;
-constexpr uint32_t FH_MEM_RCSR_CHNL0_CONFIG_REG = 0x03110;
-constexpr uint32_t FH_MEM_RSSR_RX_STATUS_REG = 0x032C4;
-constexpr uint32_t FH_MEM_RSSR_CHNL0_RX_STATUS_CHNL_IDLE = 0x01000000;
+// CSR bit fields used by the bring-up handshake.
+constexpr uint32_t CSR_INT_BIT_ALIVE    = 1u << 0;  // uCode is alive
+constexpr uint32_t CSR_INT_BIT_FH_RX    = 1u << 3;
+constexpr uint32_t CSR_INT_BIT_FH_TX    = 1u << 7;
+constexpr uint32_t CSR_INT_BIT_SW_ERR   = 1u << 11;
+constexpr uint32_t CSR_INT_BIT_HW_ERR   = 1u << 9;
+constexpr uint32_t CSR_MBOX_SET_REG_OS_ALIVE = 0x20; // driver tells uCode it is alive
+constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY = 0x00000001;
+constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_INIT_DONE       = 0x00000004;
+constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ  = 0x00000008;
+constexpr uint32_t CSR_RESET_REG_FLAG_MASTER_DISABLED    = 0x00000004;
+constexpr uint32_t CSR_RESET_REG_FLAG_STOP_MASTER        = 0x00000040;
+constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET           = 0x00000800;
 
-// FH DMA channel registers. 7000-series has 8 channels; channel 0 is the
-// command queue, 1..7 are the TX/RX data queues. Each channel's base is
-// FH_MEM_CPUPERIOD_SEL-style; the stride below is the standard 0x100 lag.
-constexpr unsigned kFhChannelCount = 8;
-constexpr uint32_t FH_CHNL0_BASE = 0x03000;
-constexpr uint32_t FH_CHNL_STRIDE = 0x00100;
+// ---- FH (flow handler) memory -- IWM_FH_MEM_LOWER_BOUND = 0x1000 ----
+constexpr uint32_t FH_MEM_LOWER_BOUND = 0x1000;
+constexpr uint32_t FH_MEM_UPPER_BOUND = 0x2000;
 
-constexpr uint32_t FH_CHNL_CFG_OFFSET(unsigned ch) {
-  return FH_CHNL0_BASE + ch * FH_CHNL_STRIDE;
+constexpr uint32_t FH_KW_MEM_ADDR_REG            = FH_MEM_LOWER_BOUND + 0x97C; // keep-warm buffer
+constexpr uint32_t FH_MEM_CBBC_0_15_LOWER_BOUND  = FH_MEM_LOWER_BOUND + 0x9D0; // TFD circular-buffer bases
+constexpr uint32_t FH_MEM_RSCSR_CHNL0            = FH_MEM_LOWER_BOUND + 0xBC0; // RX SRAM control/status
+constexpr uint32_t FH_RSCSR_CHNL0_STTS_WPTR_REG  = FH_MEM_RSCSR_CHNL0 + 0x000; // 8-byte RX status buffer PA
+constexpr uint32_t FH_RSCSR_CHNL0_RBDCB_BASE_REG = FH_MEM_RSCSR_CHNL0 + 0x004; // RBD circular-buffer PA
+constexpr uint32_t FH_RSCSR_CHNL0_RBDCB_WPTR_REG = FH_MEM_RSCSR_CHNL0 + 0x008; // driver RX write pointer
+constexpr uint32_t FH_RSCSR_CHNL0_RDPTR_REG      = FH_MEM_RSCSR_CHNL0 + 0x00C; // device RX read pointer
+
+constexpr uint32_t FH_MEM_RCSR_CHNL0_CONFIG_REG  = FH_MEM_LOWER_BOUND + 0xC00; // RX DMA config
+constexpr uint32_t FH_RCSR_CHNL0_RBDCB_WPTR_REG  = FH_MEM_RCSR_CHNL0_CONFIG_REG + 0x008;
+constexpr uint32_t FH_RCSR_CHNL0_FLUSH_RB_REQ    = FH_MEM_RCSR_CHNL0_CONFIG_REG + 0x010;
+
+constexpr uint32_t FH_MEM_RSSR_SHARED_CTRL_REG   = FH_MEM_LOWER_BOUND + 0xC40;
+constexpr uint32_t FH_MEM_RSSR_RX_STATUS_REG     = FH_MEM_LOWER_BOUND + 0xC44;
+constexpr uint32_t FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE = 0x01000000; // bit 24
+
+constexpr uint32_t FH_MEM_TCSR_LOWER_BOUND       = FH_MEM_LOWER_BOUND + 0xD00; // TX DMA channels
+constexpr uint32_t FH_TCSR_CHNL_NUM              = 8;
+constexpr uint32_t FH_MEM_TSSR_LOWER_BOUND       = FH_MEM_LOWER_BOUND + 0xEA0;
+constexpr uint32_t FH_MEM_TSSR_TX_STATUS_REG     = FH_MEM_TSSR_LOWER_BOUND + 0x010;
+constexpr uint32_t FH_MEM_TSSR_TX_ERROR_REG      = FH_MEM_TSSR_LOWER_BOUND + 0x018;
+
+inline uint32_t FH_MEM_CBBC_QUEUE(unsigned q) {
+  // 7000-series: 16 base pointers at 0x19D0, 4 bytes apart.
+  return FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * q;
+}
+inline uint32_t FH_TCSR_CHNL_TX_CONFIG_REG(unsigned ch) {
+  return FH_MEM_TCSR_LOWER_BOUND + 0x20 * ch;
+}
+inline uint32_t FH_TCSR_CHNL_TX_CREDIT_REG(unsigned ch) {
+  return FH_MEM_TCSR_LOWER_BOUND + 0x20 * ch + 0x4;
+}
+inline uint32_t FH_TCSR_CHNL_TX_BUF_STS_REG(unsigned ch) {
+  return FH_MEM_TCSR_LOWER_BOUND + 0x20 * ch + 0x8;
 }
 
-// Shared-memory targets used by the alive/ready handshake.
-constexpr uint32_t IWM_ALIVE_OFF = 0x0000;
-constexpr uint32_t IWM_READY_OFF = 0x0040;
-constexpr uint32_t IWM_ERROR_EVENT_TABLE_OFF = 0x0900;
+// RX config register (RCSR_CHNL0_CONFIG_REG) bit fields / values.
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_RB_TIMEOUT_MSK = 0x00000FF0;
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_MSK   = 0x00001000;
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_RB_SIZE_MSK    = 0x00030000;
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_RBDBC_SIZE_MSK = 0x00F00000;
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_DMA_CHNL_EN_MSK = 0xC0000000;
+constexpr uint32_t FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS       = 20;
+constexpr uint32_t FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K   = 0x00000000;
+constexpr uint32_t FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL = 0x00001000;
+constexpr uint32_t FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL   = 0x80000000;
+constexpr unsigned RX_RB_TIMEOUT = 0x11;
 
-// Reset / init control bits.
-constexpr uint32_t CSR_RESET_REG_FLAG_MASTER_DISABLED = 0x00000004;
-constexpr uint32_t CSR_RESET_REG_FLAG_STOP_MASTER = 0x00000040;
-constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET = 0x00000800;
+// TX config register (TCSR) bit fields / values.
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE = 0x00000008;
+constexpr uint32_t FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE   = 0x80000000;
+constexpr uint32_t FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID  = 0x00000003;
 
+// RX/TX service channels and queue numbering (legacy, non-DQA).
+constexpr unsigned FH_SRVC_CHNL     = 9;
+constexpr unsigned CMD_QUEUE        = 9;
+constexpr unsigned AUX_QUEUE        = 15;
+constexpr unsigned OFFCHANNEL_QUEUE = 8;
+constexpr unsigned MAX_QUEUES       = 31;
+constexpr unsigned RX_QUEUE_SIZE    = 256;
+constexpr unsigned RX_QUEUE_MASK    = 255;
+constexpr unsigned RX_QUEUE_SIZE_LOG = 8;
+
+// TFD (transmit frame descriptor) geometry.
+constexpr unsigned NUM_OF_TBS           = 20;
+constexpr unsigned TFD_QUEUE_SIZE_MAX   = 256;
+constexpr unsigned TFD_QUEUE_SIZE_BC_DUP = 64;
+constexpr unsigned TFD_QUEUE_BC_SIZE    = TFD_QUEUE_SIZE_MAX + TFD_QUEUE_SIZE_BC_DUP; // 320
+constexpr unsigned TFD_SIZE             = 128; // bytes per TFD
+
+// ---- Firmware alive/ready (shared memory, not a single CSR) ----
+// Alive response is written by uCode into shared memory; its SRAM address is
+// reported through the DRAM interrupt table. The 7000-series uses v1/v2 of
+// iwm_alive_resp (see iwm_hw.h). Magic/status values from if_iwmreg.h:
+constexpr uint16_t ALIVE_STATUS_ERR = 0xDEAD;
+constexpr uint16_t ALIVE_STATUS_OK  = 0xCAFE;
+constexpr uint32_t ALIVE_RESP_UCODE_OK = 1u << 0;
+constexpr uint32_t ALIVE_RESP_RFKILL   = 1u << 1;
+constexpr uint8_t  FW_TYPE_HW      = 0;
+constexpr uint8_t  FW_TYPE_PROT    = 1;
+constexpr uint8_t  FW_TYPE_AP      = 2;
+constexpr uint32_t FW_SUBTYPE_FULL_FEATURE = 0;
+// Notification IDs used on the ready path.
+constexpr uint32_t INIT_COMPLETE_NOTIF = 0x4;
+// Shared-memory offsets are reported by the firmware, not fixed here.
+// These anchors are kept for the offline memory mirror in iwm_hw.h.
+constexpr uint32_t ALIVE_OFF           = 0x0000;
+constexpr uint32_t ERROR_EVENT_TABLE_OFF = 0x0900;
+
+// Kept as an alias for code that referenced the Stage 3 name.
+constexpr uint32_t IWM_ALIVE_TIMESTAMP = 0x0000;
+
+// ---- Device identity helpers ----
 inline const char *device_name(uint16_t device_id) {
   switch (device_id) {
   case kDevice3165: return "Intel Wireless-AC 3165 (7265D)";

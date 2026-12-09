@@ -37,6 +37,7 @@ struct Options {
   std::string country;
   std::string firmware_dir;
   bool scaffold = false;
+  bool hw_skeleton = false;
   bool verbose = false;
 };
 
@@ -58,6 +59,8 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.firmware_dir = argv[++i];
     } else if (std::strcmp(a, "--scaffold") == 0) {
       o.scaffold = true;
+    } else if (std::strcmp(a, "--hw-skeleton") == 0) {
+      o.hw_skeleton = true;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -74,8 +77,9 @@ int main(int argc, char **argv) {
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
                  "usage: %s <channel> [--width 20|40|80] [--country XX] "
-                 "[--firmware DIR] [--scaffold] [--verbose]\n"
-                 "  --scaffold runs the pipe without hardware (tests only)\n",
+                 "[--firmware DIR] [--scaffold] [--hw-skeleton] [--verbose]\n"
+                 "  --scaffold runs the pipe without hardware (tests only)\n"
+                 "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n",
                  argv[0]);
     return 2;
   }
@@ -88,7 +92,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  IwmDevice dev([](const std::string &line) { log_line(line); }, opt.scaffold);
+  IwmDevice dev([](const std::string &line) { log_line(line); },
+                opt.scaffold, opt.hw_skeleton);
   std::atomic<bool> ready{false}, failed{false};
   const uint8_t address[6] = {0x00, 0x16, 0xea, 0x31, 0x65, 0x01};
 

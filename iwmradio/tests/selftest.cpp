@@ -96,6 +96,67 @@ int main() {
         !iwm::regs::supported_device(0x9999), "device ID filter");
   check(iwm::regs::device_name(iwm::regs::kDevice3165) != nullptr, "device name lookup");
 
+  // --- Phase 4: corrected 7000-series register offsets ---
+  // These were iwx/AX200 values in Stage 3; lock the corrected ones in.
+  check(iwm::regs::CSR_HW_IF_CONFIG_REG == 0x000, "CSR_HW_IF_CONFIG_REG is 7000-series");
+  check(iwm::regs::CSR_INT == 0x008, "CSR_INT is 7000-series");
+  check(iwm::regs::CSR_GP_CNTRL == 0x024, "CSR_GP_CNTRL offset");
+  check(iwm::regs::CSR_MBOX_SET_REG == 0x088, "MBOX_SET_REG offset");
+  check(iwm::regs::FH_MEM_LOWER_BOUND == 0x1000, "FH MEM lower bound");
+  check(iwm::regs::FH_MEM_RCSR_CHNL0_CONFIG_REG == 0x1C00, "RCSR config offset");
+  check(iwm::regs::FH_MEM_CBBC_QUEUE(0) == 0x19D0, "CBBC queue 0 offset");
+  check(iwm::regs::FH_MEM_CBBC_QUEUE(1) == 0x19D4, "CBBC queue stride");
+  check(iwm::regs::FH_TCSR_CHNL_TX_CONFIG_REG(0) == 0x1D00, "TCSR TX config offset");
+  check(iwm::regs::FH_TCSR_CHNL_TX_CONFIG_REG(1) == 0x1D20, "TCSR channel stride");
+
+  // --- Phase 4: alive response parsing ---
+  auto alive_bytes = iwm::hw::make_alive_bytes(8, 0);
+  iwm::hw::AliveInfo ai;
+  check(iwm::hw::parse_alive(alive_bytes.data(), alive_bytes.size(), ai, error),
+        "valid alive response parses");
+  check(ai.status == iwm::regs::ALIVE_STATUS_OK && ai.ucode_ok(), "alive UCODE_OK");
+  check(ai.api_major == 8 && ai.scd_base_ptr != 0, "alive version + scd base");
+  bad = alive_bytes;
+  bad[0] = 0xAD; bad[1] = 0xDE; // status = 0xDEAD
+  check(!iwm::hw::parse_alive(bad.data(), bad.size(), ai, error) &&
+        error.find("0xCAFE") != std::string::npos, "bad alive status rejected");
+  bad = alive_bytes;
+  bad.assign(20, 0); // too short
+  check(!iwm::hw::parse_alive(bad.data(), bad.size(), ai, error), "short alive rejected");
+
+  // --- Phase 4: handshake state machine on the memory mirror ---
+  auto hs = iwm::run_hw_skeleton(iwm::regs::kDevice3165, 8, 0);
+  check(hs.ok(), "healthy simulated card reaches Ready");
+  check(hs.handshake.phase == iwm::hw::Phase::Ready, "handshake phase Ready");
+  check(hs.rx_arm.writes.size() == 4, "RX arm plan has 4 writes");
+  check(hs.tx_arm.writes.size() == 2, "TX arm plan has 2 writes");
+  check(hs.geometry.total_dma_bytes() > iwm::dma::kTxRingBytes, "DMA pool sized");
+  check((iwm::dma::rx_config_value() &
+         iwm::regs::FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL) != 0,
+        "RX config enables DMA");
+
+  // A dead card (no clock ready) must fail the handshake, not hang.
+  iwm::hw::MemoryHwAccess dead(iwm::regs::kDevice3165);
+  dead.write32(iwm::regs::CSR_HW_REV, 0x31);
+  auto hs_dead = iwm::hw::wait_alive_ready(dead, iwm::regs::kDevice3165, 2);
+  check(hs_dead.phase == iwm::hw::Phase::Failed, "dead card fails handshake");
+  check(hs_dead.error.find("clock") != std::string::npos, "dead card reports clock timeout");
+
+  // --- Phase 4: TFD/RBD layout and doorbell values ---
+  iwm::dma::Tfd tfd;
+  tfd.num_tbs = 1;
+  tfd.tbs.push_back({0x12345678, iwm::dma::TfdTb::encode_hi_len(0x2, 0x800)});
+  uint8_t wire[iwm::dma::kTfdBytes] = {};
+  tfd.encode(wire, sizeof(wire));
+  check(wire[3] == 1, "TFD num_tbs encoded");
+  check(wire[4] == 0x78 && wire[7] == 0x12, "TFD tb.lo little endian");
+  check(wire[8] == 0x02 && wire[9] == 0x80, "TFD tb.hi_n_len encoded");
+  check(iwm::dma::kTfdBytes == 128 && iwm::dma::kRbStatusBytes == 12,
+        "descriptor sizes match itlwm");
+  check(iwm::dma::tx_config_value() ==
+        (iwm::regs::FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE |
+         iwm::regs::FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE), "TX config value");
+
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;
 }

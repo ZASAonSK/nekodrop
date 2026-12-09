@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Minimal scaffold for Intel 7000-series (iwm) cards, starting with 3165.
+/* Scaffold for Intel 7000-series (iwm) cards, starting with 3165.
  *
- * Only the core listener/injector calls of radio_backend.h are implemented.
- * Every optional capability is off: no firmware load, no station, no scan,
- * no Block Ack, no aggregation. The real bring-up (iwlwifi-7265D-29.ucode,
- * FH DMA queues, channel flags) is Stage 3 and replaces the bodies below.
+ * Only the core listener/injector calls of radio_backend.h are implemented;
+ * every optional capability is off (no station, scan, Block Ack, aggregation).
+ * Stage 3 added an offline firmware-container parser and bring-up state
+ * machine. Phase 4 adds an HwAccess abstraction, an alive/ready handshake and
+ * FH DMA ring/doorbell planning -- all exercised against an in-memory mirror.
  *
- * `scaffold` mode exists so the launch grammar and the radio pipe can be
- * tested without the card. Without it open() refuses to start, so an
- * experimental build cannot silently pretend to drive hardware.
+ * `scaffold` mode exists so the launch grammar, radio pipe and bring-up logic
+ * can be tested without the card. Without it open() refuses to start, so an
+ * experimental build cannot silently pretend to drive hardware. The real
+ * card port (RegProxy-backed HwAccess + AWE DMA pool) is still pending.
  */
 #pragma once
 
@@ -19,7 +21,9 @@
 #include <string>
 #include <utility>
 
+#include "iwm_dma.h"
 #include "iwm_firmware.h"
+#include "iwm_hw.h"
 #include "iwm_regs.h"
 #include "radio_backend.h"
 
@@ -101,6 +105,52 @@ inline BringUpResult bring_up_from_file(uint16_t device_id,
   return r;
 }
 
+// Phase 4 hardware skeleton result. The handshake and the DMA doorbell plan
+// are produced against an in-memory mirror; nothing is applied to a card.
+struct HwSkeletonResult {
+  hw::HandshakeResult handshake;
+  dma::DoorbellPlan rx_arm;
+  dma::DoorbellPlan tx_arm;
+  dma::RingGeometry geometry;
+  std::vector<std::string> steps;
+  std::string error;
+  bool ok() const { return handshake.ok(); }
+};
+
+// Runs the Phase 4 skeleton: an offline CSR alive/ready handshake against a
+// simulated card plus the RX/TX doorbell plans a real port would replay.
+// `simulate` builds a healthy register/SRAM mirror; no physical device is
+// opened. This is a review/self-test hook, not a driver.
+inline HwSkeletonResult run_hw_skeleton(uint16_t device_id, uint8_t api_major,
+                                        uint8_t api_minor) {
+  HwSkeletonResult r;
+  r.geometry = dma::RingGeometry{};
+  r.steps.push_back("hw-skeleton: using memory mirror (no PCI BAR mapped)");
+
+  hw::MemoryHwAccess mem(device_id);
+  mem.simulate_healthy_card(api_major, api_minor);
+  std::string open_error;
+  if (!mem.open(open_error)) {
+    r.error = "memory mirror open: " + open_error;
+    return r;
+  }
+  r.handshake = hw::wait_alive_ready(mem, device_id);
+  for (const auto &s : r.handshake.steps) r.steps.push_back(s);
+  if (!r.handshake.ok()) {
+    r.error = "handshake: " + r.handshake.error;
+    return r;
+  }
+
+  // Physical addresses are arbitrary here: the point is the write order and
+  // the shifted values, which a real port supplies from its DMA pool.
+  r.rx_arm = dma::arm_rx(0x40000000ull, 0x40001000ull);
+  r.tx_arm = dma::arm_tx(regs::CMD_QUEUE, 0x40008000ull);
+  r.steps.push_back("dma: RX arm plan (" + std::to_string(r.rx_arm.writes.size()) + " writes)");
+  r.steps.push_back("dma: TX arm plan (" + std::to_string(r.tx_arm.writes.size()) + " writes)");
+  r.steps.push_back("dma: ring pool " + std::to_string(r.geometry.total_dma_bytes()) + " bytes");
+  return r;
+}
+
 } // namespace iwm
 
 class IwmDevice {
@@ -112,8 +162,8 @@ public:
 
   static constexpr RadioCapabilities kCapabilities = iwm::capabilities();
 
-  explicit IwmDevice(Logger log, bool scaffold = false)
-      : _log(std::move(log)), _scaffold(scaffold) {}
+  explicit IwmDevice(Logger log, bool scaffold = false, bool hw_skeleton = false)
+      : _log(std::move(log)), _scaffold(scaffold), _hw_skeleton(hw_skeleton) {}
 
   bool open(const Options &options, std::string &error) {
     if (!_scaffold) {
@@ -135,6 +185,25 @@ public:
         _open = false;
         return false;
       }
+
+      // Phase 4: with firmware validated, exercise the CSR handshake and DMA
+      // doorbell planning against the memory mirror. This is optional and
+      // still hardware-free; it lets the launch chain be verified end to end.
+      if (_hw_skeleton) {
+        const uint8_t api = _bring_up.firmware.version.api & 0xFF;
+        const uint8_t serial = _bring_up.firmware.version.serial & 0xFF;
+        _hw_skeleton_result = iwm::run_hw_skeleton(iwm::regs::kDevice3165, api, serial);
+        for (const auto &step : _hw_skeleton_result.steps) _log("  " + step);
+        if (!_hw_skeleton_result.ok()) {
+          error = "hw skeleton failed: " + _hw_skeleton_result.error;
+          _open = false;
+          return false;
+        }
+      }
+    } else if (_hw_skeleton) {
+      error = "--hw-skeleton requires --firmware DIR (need a parsed image)";
+      _open = false;
+      return false;
     }
     return true;
   }
@@ -189,6 +258,7 @@ public:
   uint8_t channel() const { return _channel; }
   unsigned width_mhz() const { return _width; }
   const std::array<uint8_t, 6> &hw_address() const { return _hw; }
+  const iwm::HwSkeletonResult &hw_skeleton() const { return _hw_skeleton_result; }
 
   bool stop() {
     _open = false;
@@ -198,6 +268,7 @@ public:
 private:
   Logger _log;
   bool _scaffold = false;
+  bool _hw_skeleton = false;
   bool _open = false;
   uint8_t _channel = 0;
   unsigned _width = 20;
@@ -206,4 +277,5 @@ private:
   RxHandler _on_rx;
   TxStatusHandler _on_tx;
   iwm::BringUpResult _bring_up;
+  iwm::HwSkeletonResult _hw_skeleton_result;
 };
