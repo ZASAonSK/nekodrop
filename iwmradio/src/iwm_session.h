@@ -247,7 +247,7 @@ class IwmRadioSession {
     auxp.addr = zero_addr;
     cmd::build_add_sta_cmd_ex(aux, sizeof(aux), auxp);
     if (!send_checked(cmd::kAddSta, aux, sta_type_api ? sizeof(aux) : sizeof(aux) - 4,
-                      "ADD_STA aux", error)) return false;
+                      "ADD_STA aux", error, true)) return false;
     uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
     cmd::build_scd_queue_cfg_cmd(scdq, 15, 2, 1 /* IWM_TX_FIFO_BE */, 0, 8, false);
     if (!send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq),
@@ -274,7 +274,7 @@ class IwmRadioSession {
                                                 sta_type_api, nullptr});
     if (!send_checked(cmd::kAddSta, sta.data(),
                       sta_type_api ? sta.size() : sta.size() - 4,
-                      "ADD_STA monitor", error)) return false;
+                      "ADD_STA monitor", error, true)) return false;
 
     // iwm_run() follow-up for monitor: MAC MODIFY, SF full-on, multicast,
     // device power. Beacon filtering/quotas are irrelevant to a pure listener.
@@ -480,22 +480,25 @@ class IwmRadioSession {
 
   void L(const std::string &s) const { if (_log) _log("session: " + s); }
 
-  // Send a host command and require a successful firmware reply. All 7000-series
-  // commands generate a reply packet (even those itlwm sends async), so waiting
-  // here also proves the command was accepted rather than merely DMA'd.
+  // Send a host command. `want_resp` must match the firmware command's flags:
+  // itlwm sends most configuration commands (TX_ANT/BT_CONFIG/SF/PHY_CONFIG/
+  // PHY_CONTEXT/MAC_CONTEXT/BINDING/...) with flags=0 -- they do NOT generate
+  // a reply. Only status-bearing commands (ADD_STA, SCD_QUEUE_CFG) use
+  // IWM_CMD_WANT_RESP. Waiting for a reply on a fire-and-forget command times
+  // out (the 3165 REGULAR PHY_CONFIG failure); matching an unrelated packet
+  // by idx is also unsafe.
   bool send_checked(uint8_t code, const uint8_t *payload, size_t len,
-                    const char *name, std::string &error) {
-    const uint32_t status = _cmd->send(code, 0, payload, len, true,
+                    const char *name, std::string &error,
+                    bool want_resp = false) {
+    const uint32_t status = _cmd->send(code, 0, payload, len, want_resp,
                                        *_rx.buffers, _rx.rb_count, error);
-    // Most commands use a 0 status; REPLY_ADD_STA uses 1 (IWM_ADD_STA_SUCCESS).
-    // REPLY_ERROR is mapped to 0xFFFFFFFE by CommandChannel::send().
     if (status == 0xFFFFFFFFu || status == 0xFFFFFFFEu || status > 1u) {
       char b[16];
       std::snprintf(b, sizeof(b), "0x%08X", status);
       L(std::string(name) + " FAILED status=" + b + ": " + error);
       return false;
     }
-    L(std::string(name) + " ok");
+    L(std::string(name) + (want_resp ? " ok (reply)" : " sent"));
     return true;
   }
 
