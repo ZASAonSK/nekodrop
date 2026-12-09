@@ -331,18 +331,20 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     log_line("cmd-test: MAC_CONTEXT sent (listener, promiscuous)");
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // BINDING (0x2b): bind PHY(0) + MAC(0). this one DOES expect status.
+    // BINDING (0x2b): bind PHY(0) + MAC(0). Context commands are fire-and-
+    // forget on this firmware (no generic reply), like PHY/MAC context.
     uint8_t binding[iwm::cmd::kBindingCmdBytes] = {};
     iwm::cmd::build_binding_cmd(binding);
-    const uint32_t bind_status =
-        channel.send(0x2b, 0, binding, sizeof(binding), true,
-                     *rx_ring.buffers, rx_ring.rb_count, cerr);
-    if (bind_status == 0xFFFFFFFFu) {
-      log_line("cmd-test: BINDING FAILED: " + cerr);
-      return 1;
-    }
-    log_line("cmd-test: BINDING status=0x" +
-             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", bind_status); return std::string(b); }());
+    channel.send(0x2b, 0, binding, sizeof(binding), false,
+                 *rx_ring.buffers, rx_ring.rb_count, cerr);
+    log_line("cmd-test: BINDING sent (fire-and-forget)");
+    // Monitor contexts set: let the card listen briefly, then check whether
+    // it is delivering frames (beacons / probe requests) into the RX ring.
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    const size_t npkts = iwm::cmd::count_rx_packets(*rx_ring.buffers, rx_ring.rb_count);
+    log_line("cmd-test: RX packets after monitor setup = " + std::to_string(npkts));
+    log_line("cmd-test: " + iwm::cmd::dump_rx(*rx_ring.buffers, rx_ring.rb_count,
+                                               *rx_ring.status));
     log_line("cmd-test: OK (monitor contexts: PHY + MAC + BINDING)");
   }
   return 0;

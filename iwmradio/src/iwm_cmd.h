@@ -180,6 +180,20 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
   return false;
 }
 
+// Count non-empty RX packets across all receive buffers (excluding invalid
+// markers). Used to tell whether the card started delivering frames after
+// monitor contexts were set up.
+inline size_t count_rx_packets(const dma::DmaSegment &buffers, size_t rb_count) {
+  size_t n = 0;
+  for (size_t b = 0; b < rb_count; ++b) {
+    const uint8_t *rb = buffers.va + b * dma::kDmaPageBytes;
+    const uint32_t lnf = rd32le(rb);
+    const uint32_t flen = lnf & 0x3FFF;
+    if (lnf && lnf != 0xFFFFFFFFu && flen >= 4) ++n;
+  }
+  return n;
+}
+
 // ---- Monitor setup command builders (7000-series, itlwm iwm_auth path) ----
 // struct iwm_phy_context_cmd (API v1), 36 bytes, packed:
 //   [0] id_and_color [4] action [8] apply_time [12] tx_param_color
