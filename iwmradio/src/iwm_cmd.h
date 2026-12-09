@@ -180,6 +180,32 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
   return false;
 }
 
+// ---- Monitor setup command builders (7000-series, itlwm iwm_auth path) ----
+// struct iwm_phy_context_cmd (API v1), 36 bytes, packed:
+//   [0] id_and_color [4] action [8] apply_time [12] tx_param_color
+//   [16] ci{band,channel,width,ctrl_pos} [20] txchain_info [24] rxchain_info
+//   [28] acquisition_data [32] dsp_cfg_flags
+constexpr size_t kPhyContextBytes = 36;
+inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel,
+                                  uint8_t tx_ant = 0x3, uint8_t rx_ant = 0x3) {
+  std::memset(out, 0, kPhyContextBytes);
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w32(0, 0);   // id_and_color = id 0, color 0
+  w32(4, 1);   // action = FW_CTXT_ACTION_ADD
+  w32(8, 0);   // apply_time = immediate
+  w32(12, 0);  // tx_param_color
+  out[16] = channel <= 14 ? 1 : 0; // band: 1 = 2.4 GHz, 0 = 5 GHz
+  out[17] = channel;
+  out[18] = 0; // width = 20 MHz
+  out[19] = 0; // ctrl_pos = 1_BELOW
+  w32(20, tx_ant);                              // txchain_info
+  w32(24, (rx_ant << 1) | (1u << 10) | (1u << 12)); // rxchain_info: valid<<1, cnt<<10, mimo_cnt<<12
+  w32(28, 0);  // acquisition_data
+  w32(32, 0);  // dsp_cfg_flags
+}
+
 // Diagnostic: dump the RX status and the first bytes of each receive buffer
 // so a real-card run reveals whether a reply landed and where. Only RBs whose
 // len_n_flags looks valid (not all-ones) are shown.

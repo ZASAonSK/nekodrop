@@ -500,6 +500,18 @@ int main() {
     check(!iwm::cmd::find_response(rb.data(), rb.size(), 0x98, 9, 3, miss),
           "cmd: find_response rejects wrong code (ALIVE not a reply)");
   }
+  // PHY_CONTEXT monitor-setup payload layout (itlwm iwm_phy_ctxt_cmd).
+  {
+    uint8_t phy[iwm::cmd::kPhyContextBytes] = {};
+    iwm::cmd::build_phy_context_cmd(phy, 6);
+    check(phy[4] == 1, "cmd: PHY_CONTEXT action=ADD");
+    check(phy[16] == 1 && phy[17] == 6 && phy[18] == 0,
+          "cmd: PHY_CONTEXT band=2.4GHz channel=6 width=20");
+    // txchain_info at 20 = 0x3; rxchain_info at 24 = (3<<1)|(1<<10)|(1<<12)
+    const uint32_t rxchain = (3u << 1) | (1u << 10) | (1u << 12);
+    check(phy[20] == 3 && phy[24] == static_cast<uint8_t>(rxchain & 0xFF),
+          "cmd: PHY_CONTEXT tx/rx chain info encoded");
+  }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;

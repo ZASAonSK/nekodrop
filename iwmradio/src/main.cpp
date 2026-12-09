@@ -296,7 +296,22 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
     }
     log_line("cmd-test: TX_ANT reply status=0x" +
              [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", status); return std::string(b); }());
-    log_line("cmd-test: OK (host command round-trip verified)");
+
+    // Next init/monitor step: PHY_CONTEXT(0x8) to configure the PHY on our
+    // AWDL channel. A successful reply proves we can build monitor-setup
+    // command payloads, not just the trivial TX_ANT one.
+    uint8_t phy[iwm::cmd::kPhyContextBytes] = {};
+    iwm::cmd::build_phy_context_cmd(phy, 6); // AWDL channel 6 (2.4 GHz)
+    const uint32_t phy_status =
+        channel.send(0x08, 0, phy, sizeof(phy), true,
+                     *rx_ring.buffers, rx_ring.rb_count, cerr);
+    if (phy_status == 0xFFFFFFFFu) {
+      log_line("cmd-test: PHY_CONTEXT FAILED: " + cerr);
+      return 1;
+    }
+    log_line("cmd-test: PHY_CONTEXT reply status=0x" +
+             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", phy_status); return std::string(b); }());
+    log_line("cmd-test: OK (host command round-trip + PHY_CONTEXT verified)");
   }
   return 0;
 }
