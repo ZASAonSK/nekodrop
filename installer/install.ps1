@@ -357,16 +357,16 @@ if ($SelfTest) {
   function Ascii([string]$s) { return ("$s" -cmatch '^[\x09\x0A\x0D\x20-\x7E]*$') }
 
   # Exact supported IDs with a 4-hex boundary.
-  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
+  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|3165)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
     $fail += "supported-card pattern changed: $SupportedCardPattern"
   }
-  # iwm scaffold diagnostic install only matches a real 8086:3165, never a
-  # 5-digit lookalike or a sibling; the normal supported pattern is unchanged.
+  # The 3165 is now a supported iwm monitor/inject card, but a 5-digit
+  # lookalike or the 3168 sibling must still never match.
   $iwm3165 = '^PCI\\VEN_8086&DEV_3165(?=&|\\|$)'
-  if ("PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\4&3E9B490&0&00E2" -notmatch $iwm3165) { $fail += '3165 diagnostic id not matched' }
-  if ("PCI\VEN_8086&DEV_31651&SUBSYS_40108086" -match $iwm3165) { $fail += '5-digit DEV_31651 matched 3165 diagnostic' }
-  if ("PCI\VEN_8086&DEV_3168&SUBSYS_40108086" -match $iwm3165) { $fail += 'sibling 3168 matched 3165 diagnostic' }
-  if ("PCI\VEN_8086&DEV_3165" -match $SupportedCardPattern) { $fail += '3165 must stay out of the daily-use supported pattern' }
+  if ("PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\4&3E9B490&0&00E2" -notmatch $iwm3165) { $fail += '3165 id not matched' }
+  if ("PCI\VEN_8086&DEV_31651&SUBSYS_40108086" -match $iwm3165) { $fail += '5-digit DEV_31651 matched 3165' }
+  if ("PCI\VEN_8086&DEV_3168&SUBSYS_40108086" -match $iwm3165) { $fail += 'sibling 3168 matched 3165' }
+  if ("PCI\VEN_8086&DEV_3165" -notmatch $SupportedCardPattern) { $fail += '3165 missing from daily-use supported pattern' }
   foreach ($mtkDev in '7902', '7961', '0608', '7922', '0616') {
     if ("PCI\VEN_14C3&DEV_$mtkDev&SUBSYS_60401A3B&REV_00\4&1" -notmatch $SupportedCardPattern) { $fail += "14C3:$mtkDev not accepted" }
     if ("PCI\VEN_14C3&DEV_$($mtkDev)1&SUBSYS_60401A3B" -match $SupportedCardPattern) { $fail += "5-digit DEV_$($mtkDev)1 matched as MediaTek" }
