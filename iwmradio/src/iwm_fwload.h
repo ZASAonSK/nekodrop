@@ -55,7 +55,7 @@ inline bool regs_ok() {
          FH_SRVC_CHNL_SRAM_ADDR_REG(9) == 0x19C8 &&
          FH_MEM_TB_MAX_LENGTH == 0x20000 &&
          HBUS_TARG_PRPH_WADDR == 0x444 && APMG_CLK_EN_REG == 0x3004 &&
-         FH_TCSR_TX_CONFIG_REG(9) == 0x1D00 + 9 * 0x20 &&
+         FH_TCSR_CHNL_TX_CONFIG_REG(9) == 0x1D00 + 9 * 0x20 &&
          (FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM == 20);
 }
 
