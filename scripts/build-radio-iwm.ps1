@@ -15,10 +15,20 @@ $build = "$repo\build\iwmradio"
 & $tools.CMake -S "$repo\iwmradio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
   "-DCMAKE_CXX_COMPILER=$compiler" -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-& $tools.CMake --build $build
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-& "$build\iwm_selftest.exe"
-if ($LASTEXITCODE -ne 0) { throw 'iwm scaffold self-test failed' }
+$bOut = Join-Path $build 'b.out'
+$bErr = Join-Path $build 'b.err'
+& $tools.CMake --build $build > $bOut 2> $bErr
+$bExit = $LASTEXITCODE
+Get-Content -LiteralPath $bOut -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::error::BUILD|$_" }
+Get-Content -LiteralPath $bErr -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::error::BUILDERR|$_" }
+if ($bExit -ne 0) { throw "build failed ($bExit)" }
+$tOut = Join-Path $build 't.out'
+$tErr = Join-Path $build 't.err'
+& "$build\iwm_selftest.exe" > $tOut 2> $tErr
+$tExit = $LASTEXITCODE
+Get-Content -LiteralPath $tOut -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::error::TEST|$_" }
+Get-Content -LiteralPath $tErr -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::error::TESTERR|$_" }
+if ($tExit -ne 0) { throw 'iwm scaffold self-test failed' }
 
 # Stage 3: place the firmware containers next to the daemon. fetch-deps.ps1
 # downloads them into third_party\firmware-iwm with pinned SHA-256 hashes.
