@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "iwm_device.h"
+#include "iwm_cmd.h"
 #include "iwm_dma_pool.h"
 #include "iwm_fwload.h"
 #include "iwm_upload.h"
@@ -430,6 +431,65 @@ int main() {
     std::string why;
     check(!iwm::upload::validate_plan(plan, empty, why),
           "plan validated against wrong image rejected");
+  }
+
+  // ---- Host command channel (offline) ----
+  check(iwm::cmd::kCmdQueue == 9 && iwm::cmd::kCmdHeaderBytes == 4,
+        "cmd: narrow header constants sane");
+  {
+    uint8_t hdr[4] = {};
+    iwm::cmd::encode_header({0x98, 0, 3, 9}, hdr); // TX_ANT, idx 3, qid 9
+    check(hdr[0] == 0x98 && hdr[1] == 0 && hdr[2] == 3 && hdr[3] == 9,
+          "cmd: narrow header encodes code/flags/idx/qid");
+    const auto d = iwm::cmd::decode_header(hdr);
+    check(d.code == 0x98 && d.idx == 3 && d.qid == 9,
+          "cmd: narrow header round-trips");
+
+    // Prepare a command with a 4-byte payload into a 4 KiB slot + TFD ring.
+    std::vector<uint8_t> slot(4096, 0), tfd_ring(iwm::dma::kTfdBytes * 8, 0);
+    const uint8_t payload[4] = {0x01, 0x00, 0x00, 0x00}; // TX_ANT valid=1
+    iwm::cmd::PreparedCmd pc;
+    std::string cerr;
+    check(iwm::cmd::prepare_command(slot.data(), slot.size(), tfd_ring.data(),
+                                    tfd_ring.size(), 3, 0, 0x98, 0,
+                                    payload, sizeof(payload), 0x12345000,
+                                    pc, cerr),
+          "cmd: prepare_command builds slot + TFD");
+    check(slot[0] == 0x98 && slot[2] == 3 && slot[3] == 9 &&
+          slot[4] == 0x01,
+          "cmd: command slot has header then payload");
+    check(pc.doorbell == ((9u << 8) | 0u) && pc.total_bytes == 8,
+          "cmd: doorbell = (qid<<8)|idx, total = hdr+payload");
+    // A large payload (>12 bytes total) must use 2 TFDs.
+    std::vector<uint8_t> big(64, 0xAB);
+    check(iwm::cmd::prepare_command(slot.data(), slot.size(), tfd_ring.data(),
+                                    tfd_ring.size(), 4, 1, 0x6a, 0,
+                                    big.data(), big.size(), 0x12345000,
+                                    pc, cerr) && pc.total_bytes == 4 + 64,
+          "cmd: large payload splits into 2 TFDs");
+    check(tfd_ring[iwm::dma::kTfdBytes + 3] == 2,
+          "cmd: num_tbs=2 for split command");
+  }
+  // Response matching from a synthetic RX buffer holding two packets; the
+  // second one echoes qid=9, idx=3 and carries status=0.
+  {
+    std::vector<uint8_t> rb(4096, 0);
+    // packet 1: unrelated (code=0xc0)
+    rb[0] = 8; rb[4] = 0xc0; rb[5] = 0; rb[6] = 0; rb[7] = 0;
+    // packet 2 at offset 12: frame_len=8, code=0x1c(REPLY_TX), idx=3, qid=9, status=0
+    uint8_t *p2 = rb.data() + 12;
+    p2[0] = 8;                       // len_n_flags low byte
+    p2[4] = 0x1c; p2[5] = 0; p2[6] = 3; p2[7] = 9;
+    p2[8] = 0; p2[9] = 0; p2[10] = 0; p2[11] = 0; // status 0
+    iwm::cmd::CmdResponse resp;
+    check(iwm::cmd::find_response(rb.data(), rb.size(), 9, 3, resp),
+          "cmd: find_response locates matching qid/idx");
+    check(resp.found && resp.code == 0x1c && resp.idx == 3 && resp.qid == 9 &&
+          resp.status == 0,
+          "cmd: response echoes code/idx/qid and status");
+    iwm::cmd::CmdResponse miss;
+    check(!iwm::cmd::find_response(rb.data(), rb.size(), 9, 7, miss),
+          "cmd: find_response rejects wrong idx");
   }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
