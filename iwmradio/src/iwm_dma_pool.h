@@ -91,6 +91,52 @@ inline RingLayout plan_ring_layout(const RingGeometry &g = RingGeometry{}) {
   return out;
 }
 
+// Adaptive planner (radio-bringup.md: "Allocate DMA memory below 4 GiB in
+// adaptive batches ... and fall back to smaller rings when locked low memory
+// is short, instead of failing the start. Log how many pages were found.")
+//
+// A user-mode AWE pool cannot promise a physically contiguous run long enough
+// for the default 8-page TX ring (the 3165 probe measured longest run = 2).
+// Rather than fail, shrink the number of TFD entries until the TX ring fits in
+// the contiguous run the machine can actually supply. Each TFD is 128 bytes,
+// so a 1-page TX ring still holds 32 entries; a 2-page ring holds 64.
+// Returns the chosen geometry plus the layout; `chosen_tx_entries` is written
+// back so the arm plan and logs report the real ring size.
+struct AdaptiveLayout {
+  RingLayout layout;
+  RingGeometry geometry;
+  size_t chosen_tx_entries = 0;
+  size_t requested_tx_entries = 0;
+  bool fell_back = false;
+};
+
+inline AdaptiveLayout plan_ring_layout_adaptive(size_t max_contiguous_pages,
+                                                const RingGeometry &g = RingGeometry{}) {
+  AdaptiveLayout out;
+  out.geometry = g;
+  out.requested_tx_entries = g.tx_ring_bytes / kTfdBytes; // 256 by default
+  if (max_contiguous_pages == 0) max_contiguous_pages = 1;
+
+  // Largest TFD count that fits the contiguous run, capped at the default and
+  // never fewer than one TFD. Round down to whole pages for the byte size.
+  size_t max_pages = max_contiguous_pages;
+  if (max_pages > detail::pages_for(g.tx_ring_bytes)) max_pages = detail::pages_for(g.tx_ring_bytes);
+  size_t entries = max_pages * kDmaPageBytes / kTfdBytes;
+  if (entries == 0) entries = 1;
+  if (entries > out.requested_tx_entries) entries = out.requested_tx_entries;
+  out.chosen_tx_entries = entries;
+  out.fell_back = entries < out.requested_tx_entries;
+
+  out.geometry.tx_ring_bytes = detail::pages_for(entries * kTfdBytes) * kDmaPageBytes;
+  out.layout = plan_ring_layout(out.geometry);
+  // With a smaller ring the TX segment no longer insists on 8 pages: it asks
+  // for exactly the pages it needs to stay contiguous.
+  const size_t tx_pages = detail::pages_for(out.geometry.tx_ring_bytes);
+  for (auto &s : out.layout.segments)
+    if (std::strcmp(s.name, "tx-ring") == 0) s.align_pages = tx_pages;
+  return out;
+}
+
 // Turns a mapped layout into the RX/TX arm plans from Phase 4. The physical
 // addresses come from the pool; the shifted register values are unchanged.
 inline DoorbellPlan arm_rx_from_layout(const RingLayout &layout) {

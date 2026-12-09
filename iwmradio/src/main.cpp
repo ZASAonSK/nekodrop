@@ -130,6 +130,15 @@ int run_hw_probe() {
     // failure: the CSR dump above is complete and no hardware was touched.
     // Treat it like an unavailable pool -- degrade gracefully, exit 0.
     log_line("hw-probe: ring mapping unavailable (" + error + ")");
+    // radio-bringup.md: fall back to a smaller ring that fits the contiguous
+    // run the machine actually supplied, and log how many entries survive.
+    const size_t run = pool.longest_run();
+    const auto adaptive = iwm::dma::plan_ring_layout_adaptive(run);
+    log_line("hw-probe: adaptive TX ring: contiguous run=" +
+             std::to_string(run) + " pages -> " +
+             std::to_string(adaptive.chosen_tx_entries) + "/" +
+             std::to_string(adaptive.requested_tx_entries) + " TFD entries" +
+             (adaptive.fell_back ? " (fell back)" : ""));
     log_line("hw-probe: skipping SRAM alive handshake; CSR dump above is complete");
     log_line("hw-probe: note: user-mode AWE cannot promise contiguous physical "
              "pages; a real TX ring needs kernel DMA or a scatter-gather layout");

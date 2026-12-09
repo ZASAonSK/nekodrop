@@ -9,6 +9,7 @@
 
 #include "iwm_device.h"
 #include "iwm_dma_pool.h"
+#include "iwm_upload.h"
 #include "iwm_probe.h"
 
 namespace {
@@ -228,6 +229,85 @@ int main() {
     if (golden_dump[i].offset != golden[i].off || golden_dump[i].value != golden[i].val)
       golden_matches = false;
   check(golden_matches, "real-card CSR golden sample matches offset map");
+
+  // --- Next phase: adaptive DMA ring layout ---
+  // The 3165 probe measured longest contiguous run = 2 pages, so the default
+  // 8-page TX ring cannot be mapped. The adaptive planner must fall back to a
+  // smaller ring that fits, instead of failing (radio-bringup.md guidance).
+  auto ad = iwm::dma::plan_ring_layout_adaptive(2);
+  check(ad.chosen_tx_entries == 64, "adaptive: 2 pages -> 64 TFD entries");
+  check(ad.fell_back && ad.requested_tx_entries == 256, "adaptive: fall back flagged");
+  check(ad.geometry.tx_ring_bytes == 8192, "adaptive: TX ring shrinks to 8 KiB");
+  bool tx_align_ok = false;
+  for (const auto &s : ad.layout.segments)
+    if (std::strcmp(s.name, "tx-ring") == 0 && s.align_pages == 2)
+      tx_align_ok = true;
+  check(tx_align_ok, "adaptive: TX segment asks for 2 contiguous pages");
+  auto ad1 = iwm::dma::plan_ring_layout_adaptive(1);
+  check(ad1.chosen_tx_entries == 32, "adaptive: 1 page -> 32 TFD entries");
+  auto ad8 = iwm::dma::plan_ring_layout_adaptive(8);
+  check(!ad8.fell_back && ad8.chosen_tx_entries == 256,
+        "adaptive: 8 pages keeps full 256-entry ring");
+  auto ad0 = iwm::dma::plan_ring_layout_adaptive(0);
+  check(ad0.chosen_tx_entries == 32, "adaptive: zero pages clamped to one");
+
+  // --- Next phase: firmware upload plan ---
+  iwm::upload::UploadPlan plan;
+  check(iwm::upload::build_upload_plan(image, plan),
+        "upload plan builds from parsed firmware");
+  check(plan.chunks.size() == 1 && plan.chunks[0].length == 4,
+        "SEC_RT TLV becomes one 4-byte chunk");
+  check(std::strcmp(plan.chunks[0].section, "SEC_RT") == 0,
+        "chunk is labelled SEC_RT");
+  check(plan.chunks[0].target_addr == iwm::upload::kLoadBase,
+        "first chunk starts at SRAM load base");
+  check(iwm::upload::validate_plan(plan, image, error),
+        "single-chunk plan validates");
+  check(plan.describe().find("SEC_RT") != std::string::npos,
+        "upload plan formats to readable text");
+
+  // Large section must be split into descriptor-sized chunks. Build a 2-chunk
+  // SEC_RT image (kMaxChunkBytes + 7 bytes) and confirm the second chunk is
+  // 4-byte aligned at the device address and source offsets advance.
+  {
+    const size_t sec_len = iwm::upload::kMaxChunkBytes + 7;
+    std::vector<uint8_t> big(88 + 8 + sec_len, 0);
+    auto put32 = [&](size_t off, uint32_t v) {
+      big[off] = v & 0xFF; big[off + 1] = (v >> 8) & 0xFF;
+      big[off + 2] = (v >> 16) & 0xFF; big[off + 3] = (v >> 24) & 0xFF;
+    };
+    put32(4, iwm::kIwmTlvUcodeMagic);
+    put32(72, (17u << 24) | (8u << 8) | 2u);
+    put32(88, static_cast<uint32_t>(iwm::UcodeTlv::SecRt));
+    put32(92, static_cast<uint32_t>(sec_len));
+    iwm::FwImage bigimg;
+    check(iwm::parse_firmware(big, bigimg, error), "large-section firmware parses");
+    iwm::upload::UploadPlan bigplan;
+    check(iwm::upload::build_upload_plan(bigimg, bigplan),
+          "large-section upload plan builds");
+    check(bigplan.chunks.size() == 2, "large section split into 2 chunks");
+    check(bigplan.chunks[0].length == iwm::upload::kMaxChunkBytes &&
+          bigplan.chunks[1].length == 7, "chunk split at descriptor limit");
+    check(bigplan.chunks[1].target_addr ==
+          iwm::upload::kLoadBase + iwm::roundup4(iwm::upload::kMaxChunkBytes),
+          "second chunk 4-byte aligned after first");
+    check(bigplan.chunks[1].source_offset > bigplan.chunks[0].source_offset,
+          "source offsets advance across chunks");
+    check(bigplan.total_bytes == sec_len, "plan total bytes = section length");
+    check(iwm::upload::validate_plan(bigplan, bigimg, error),
+          "multi-chunk plan validates");
+  }
+
+  // An empty/invalid image must not produce a plan.
+  {
+    iwm::FwImage empty;
+    iwm::upload::UploadPlan p;
+    check(!iwm::upload::build_upload_plan(empty, p),
+          "invalid firmware yields no upload plan");
+    std::string why;
+    check(!iwm::upload::validate_plan(plan, empty, why),
+          "plan validated against wrong image rejected");
+  }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
   return failed ? 1 : 0;
