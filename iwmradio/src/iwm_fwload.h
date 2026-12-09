@@ -505,6 +505,68 @@ inline void enable_ac_txq(HwAccess &hw, uint32_t sched_base, unsigned qid,
           std::to_string(fifo) + ")");
 }
 
+// iwm_nic_config / Linux iwl_mvm_nic_config: tell the hardware which MAC
+// step/dash (from CSR_HW_REV) and which radio type/step/dash (from the
+// firmware's PHY_SKU TLV) it is, before any ucode runs. Without it the 3168's
+// INIT ucode came up with ALIVE status 0xDEAD. Pre-8000 families also set
+// RADIO_SI (Linux keeps it for 7000: clearing it broke 7260 tests).
+inline void nic_config(HwAccess &hw, uint32_t phy_config, BringUpLog &log) {
+  using namespace regs;
+  const uint32_t hw_rev = hw.read32(CSR_HW_REV);
+  const uint32_t mac_step = (hw_rev & 0xCu) >> 2;          // CSR_HW_REV_STEP
+  const uint32_t mac_dash = hw_rev & 0x3u;                 // CSR_HW_REV_DASH
+  const uint32_t radio_type = phy_config & 0x3u;           // FW_PHY_CFG_RADIO_TYPE
+  const uint32_t radio_step = (phy_config >> 2) & 0x3u;    // FW_PHY_CFG_RADIO_STEP
+  const uint32_t radio_dash = (phy_config >> 4) & 0x3u;    // FW_PHY_CFG_RADIO_DASH
+  uint32_t val = (mac_step << 2) | (mac_dash << 0) | (radio_type << 10) |
+                 (radio_step << 14) | (radio_dash << 12) |
+                 0x00000200u;                              // BIT_RADIO_SI
+  const uint32_t mask = 0x00000003u /*MAC_DASH*/ | 0x0000000Cu /*MAC_STEP*/ |
+                        0x00000C00u /*PHY_TYPE*/ | 0x00003000u /*PHY_DASH*/ |
+                        0x0000C000u /*PHY_STEP*/ | 0x00000100u /*MAC_SI*/ |
+                        0x00000200u /*RADIO_SI*/;
+  const uint32_t before = hw.read32(CSR_HW_IF_CONFIG_REG);
+  hw.write32(CSR_HW_IF_CONFIG_REG, (before & ~mask) | val);
+  char b[160];
+  std::snprintf(b, sizeof(b),
+                "nic: config hw_rev=0x%08X phy_config=0x%08X radio %u/%u/%u "
+                "HW_IF_CONFIG 0x%08X -> 0x%08X",
+                hw_rev, phy_config, radio_type, radio_step, radio_dash, before,
+                hw.read32(CSR_HW_IF_CONFIG_REG));
+  log.add(b);
+}
+
+// After an ALIVE with status 0xDEAD the ucode has written its error table
+// (iwm_error_event_table) to SRAM; dump the head of it so a real-card log
+// names the assert (error_id, pc, blink/ilink, data1..3).
+inline void dump_error_table(HwAccess &hw, uint32_t table, BringUpLog &log) {
+  using namespace regs;
+  if (table == 0 || table == 0xFFFFFFFFu) {
+    log.add("fw-error: no error table pointer in ALIVE");
+    return;
+  }
+  if (!nic_lock(hw)) {
+    log.add("fw-error: nic_lock failed; cannot read error table");
+    return;
+  }
+  hw.write32(HBUS_TARG_MEM_RADDR, table);
+  uint32_t w[24];
+  for (auto &x : w) x = hw.read32(HBUS_TARG_MEM_RDAT);
+  nic_unlock(hw);
+  static const char *const names[24] = {
+      "valid", "error_id", "pc", "blink1", "blink2", "ilink1", "ilink2",
+      "data1", "data2", "data3", "bcon_time", "tsf_low", "tsf_hi", "gp1",
+      "gp2", "gp3", "ucode_ver", "hw_ver", "brd_ver", "log_pc", "frame_ptr",
+      "stack_ptr", "hcmd", "isr0"};
+  char b[64];
+  std::snprintf(b, sizeof(b), "fw-error: table at 0x%08X", table);
+  log.add(b);
+  for (size_t i = 0; i < 24; ++i) {
+    std::snprintf(b, sizeof(b), "fw-error:   %-10s 0x%08X", names[i], w[i]);
+    log.add(b);
+  }
+}
+
 // Load one ucode image and wait for its ALIVE notification. start_hw() must
 // have been called immediately before (except when continuing after an already
 // started card, which is never done here).
@@ -527,6 +589,7 @@ inline Result load_ucode_wait_alive(HwAccess &hw, const FwImage &image,
   hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
   hw.write32(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
   log.add("start_fw: rfkill bits cleared, fwload interrupt enabled");
+  nic_config(hw, image.phy_config, log); // iwm_nic_init -> iwm_nic_config
 
   if (!upload_ucode(hw, image, type, scratch, log, error)) {
     r.stage = Result::Failed; return r;
@@ -565,10 +628,22 @@ inline Result load_ucode_wait_alive(HwAccess &hw, const FwImage &image,
   if (rx_ring && rx_ring->ready()) {
     bool got = false;
     for (unsigned p = 0; p < 200 && !got; ++p) {
+      ai = hw::AliveInfo{};
       got = read_alive_packet(*rx_ring, ai, error, log);
+      if (!got && ai.status != 0) break; // a parsed ALIVE that is not 0xCAFE: final
       if (!got) sleep_us(500);
     }
-    if (!got) { r.stage = Result::Alive; return r; }
+    if (!got) {
+      if (ai.status != 0) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "ucode ALIVE status 0x%04X (not 0xCAFE), error table 0x%08X",
+                      ai.status, ai.error_event_table_ptr);
+        error = b;
+        dump_error_table(hw, ai.error_event_table_ptr, log);
+      }
+      r.error = error;
+      r.stage = Result::Alive; return r;
+    }
   } else {
     uint8_t raw[44] = {};
     if (!hw.read_sram(regs::ALIVE_OFF, raw, sizeof(raw))) {
@@ -606,7 +681,9 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
                                         log, r.error);
   r.stage = loaded.stage;
   r.sched_base = loaded.sched_base;
-  r.error = loaded.error;
+  // load_ucode_wait_alive reports through the r.error reference; only take
+  // loaded.error when it carries text, or the reason is wiped to "".
+  if (!loaded.error.empty()) r.error = loaded.error;
   return r;
 }
 

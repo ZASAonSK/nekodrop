@@ -205,7 +205,7 @@ class IwmRadioSession {
         _access, _image, fwload::UcodeType::Regular, _scratch, &_rx,
         rt_log, error);
     for (const auto &line : rt_log.lines) L(line);
-    if (!rr.ok()) { error = "REGULAR bring_up: " + rr.error; L(error); return false; }
+    if (!rr.ok()) { error = "REGULAR bring_up: " + (rr.error.empty() ? error : rr.error); L(error); return false; }
     L("REGULAR ucode ALIVE/READY ok");
 
     fwload::BringUpLog plog2;
