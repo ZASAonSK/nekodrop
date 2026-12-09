@@ -320,6 +320,28 @@ int main() {
     check(iwm::fwload::prepare_card_hw(hwcard, blog),
           "fwload: prepare_card_hw succeeds on memory mirror");
   }
+  // IWM_ALIVE arrives as an RX packet, not fixed SRAM. Build a fake RB holding
+  // [len_n_flags][code=1][flags][idx][qid][alive_resp_v1] and check the parser.
+  {
+    iwm::fwload::RxAliveRing ring;
+    iwm::dma::DmaSegment st, rbd, bufs;
+    std::vector<uint8_t> status_page(iwm::dma::kDmaPageBytes, 0);
+    std::vector<uint8_t> rb(iwm::dma::kDmaPageBytes, 0);
+    const auto alive = iwm::hw::make_alive_bytes(8, 0, 0x40000000);
+    const uint32_t frame_len = 4 + static_cast<uint32_t>(alive.size()); // hdr + payload
+    rb[0] = frame_len & 0xFF; rb[1] = (frame_len >> 8) & 0xFF; // len_n_flags
+    rb[4] = iwm::regs::NOTIF_ALIVE;                             // code
+    std::memcpy(rb.data() + 8, alive.data(), alive.size());    // payload
+    st.va = status_page.data(); st.pa = 0x1000; st.pages = 1; st.bytes = status_page.size();
+    rbd.va = nullptr; rbd.pa = 0; rbd.pages = 0; rbd.bytes = 0;
+    bufs.va = rb.data(); bufs.pa = 0x2000; bufs.pages = 1; bufs.bytes = rb.size();
+    ring.status = &st; ring.rbd = &rbd; ring.buffers = &bufs; ring.rb_count = 1;
+    iwm::hw::AliveInfo ai; std::string aerr; iwm::fwload::BringUpLog alog;
+    check(iwm::fwload::read_alive_packet(ring, ai, aerr, alog),
+          "fwload: IWM_ALIVE RX packet parses to ucode-ok");
+    check(ai.status == iwm::regs::ALIVE_STATUS_OK, "fwload: parsed alive status 0xCAFE");
+    check(ai.scd_base_ptr == 0x40000000, "fwload: parsed alive scd_base_ptr");
+  }
 
   // --- Next phase: firmware upload plan ---
   // Re-parse: the corrupt-case checks above deliberately reset `image` to

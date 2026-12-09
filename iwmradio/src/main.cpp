@@ -161,22 +161,41 @@ int run_fw_bringup(const std::string &firmware_dir) {
   // 1-page run it is 4 KiB -> 8192 chunks for a 32 MiB image; still bounded.
   const size_t scratch_pages = std::max<size_t>(1, std::min<size_t>(8, pool.longest_run()));
   log_line("fw-bringup: scratch run = " + std::to_string(scratch_pages) + " page(s)");
-  iwm::dma::RingLayout scratch_layout;
-  scratch_layout.segments.push_back({"fw-scratch", scratch_pages * iwm::dma::kDmaPageBytes,
-                                     scratch_pages, scratch_pages});
-  if (!pool.map(scratch_layout, error)) {
-    log_line("fw-bringup: AWE scratch map failed: " + error);
+
+  // The uCode posts its ALIVE response as an RX packet, not into a fixed SRAM
+  // window. Map a minimal RX ring alongside the firmware scratch so the packet
+  // has a buffer to land in: rx-status (rb_status), rx-rbd (256 descriptors),
+  // rx-buffers (256 x 4 KiB RBs, matching arm_rx's WPTR and RCSR encoding).
+  iwm::dma::RingLayout layout;
+  const size_t kRxRb = iwm::dma::kRxRingEntries; // 256
+  layout.segments.push_back({"fw-scratch", scratch_pages * iwm::dma::kDmaPageBytes,
+                             scratch_pages, scratch_pages});
+  layout.segments.push_back({"rx-rbd", kRxRb * iwm::dma::kRxRbdBytes,
+                             iwm::dma::detail::pages_for(kRxRb * iwm::dma::kRxRbdBytes), 1});
+  layout.segments.push_back({"rx-status", iwm::dma::kDmaPageBytes, 1, 1});
+  layout.segments.push_back({"rx-buffers", kRxRb * iwm::dma::kRxBufferBytes,
+                             kRxRb, 1});
+  if (!pool.map(layout, error)) {
+    log_line("fw-bringup: AWE map failed: " + error);
     return 1;
   }
-  const iwm::dma::DmaBuf scratch{
-      scratch_layout.segments[0].va, scratch_layout.segments[0].pa,
-      scratch_layout.segments[0].bytes};
+  log_line("fw-bringup: mapped layout:\n" + layout.describe());
+  auto find_seg = [&](const char *name) -> const iwm::dma::DmaSegment * {
+    for (const auto &s : layout.segments)
+      if (std::strcmp(s.name, name) == 0) return &s;
+    return nullptr;
+  };
+  const iwm::dma::DmaSegment *scratch_seg = find_seg("fw-scratch");
+  const iwm::dma::DmaBuf scratch{scratch_seg->va, scratch_seg->pa, scratch_seg->bytes};
 
-  // Point the shared SRAM window at the same page: a real uCode writes its
-  // alive response into host DRAM, which regproxy reads through this window.
-  access.set_sram_window(scratch.va, iwm::dma::kDmaPageBytes);
+  iwm::fwload::RxAliveRing rx_ring;
+  rx_ring.status = find_seg("rx-status");
+  rx_ring.rbd = find_seg("rx-rbd");
+  rx_ring.buffers = find_seg("rx-buffers");
+  rx_ring.rb_count = kRxRb;
+  log_line("fw-bringup: RX ring ready=" + std::string(rx_ring.ready() ? "yes" : "no"));
 
-  iwm::fwload::Result r = iwm::fwload::bring_up(access, image, scratch);
+  iwm::fwload::Result r = iwm::fwload::bring_up(access, image, scratch, &rx_ring);
   for (const auto &line : r.log.lines) log_line(line);
   log_line("fw-bringup: stage=" + std::to_string(static_cast<int>(r.stage)) +
            " result=" + (r.ok() ? "READY" : "NOT READY"));

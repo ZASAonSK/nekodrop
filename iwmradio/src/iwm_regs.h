@@ -218,6 +218,7 @@ constexpr uint8_t  FW_TYPE_PROT    = 1;
 constexpr uint8_t  FW_TYPE_AP      = 2;
 constexpr uint32_t FW_SUBTYPE_FULL_FEATURE = 0;
 // Notification IDs used on the ready path.
+constexpr uint8_t  NOTIF_ALIVE        = 0x1;  // IWM_ALIVE: uCode posts alive_resp_v1 as an RX packet
 constexpr uint32_t INIT_COMPLETE_NOTIF = 0x4;
 // Shared-memory offsets are reported by the firmware, not fixed here.
 // These anchors are kept for the offline memory mirror in iwm_hw.h.

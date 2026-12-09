@@ -114,6 +114,75 @@ struct Result {
   BringUpLog log;
 };
 
+// A minimal RX ring used only to catch the firmware's IWM_ALIVE notification.
+// The uCode posts alive_resp as an RX packet (code=0x01) into a receive buffer;
+// it is NOT read from a fixed SRAM address. These three segments come from the
+// AWE pool: rx-status (iwm_rb_status), rx-rbd (RBD array), rx-buffers (4 KiB each).
+struct RxAliveRing {
+  const dma::DmaSegment *status = nullptr;
+  const dma::DmaSegment *rbd = nullptr;
+  const dma::DmaSegment *buffers = nullptr;
+  size_t rb_count = 0;
+  bool ready() const { return status && status->mapped() && rbd && rbd->mapped() &&
+                              buffers && buffers->mapped() && rb_count; }
+};
+
+inline uint32_t rd32le(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint16_t rd16le(const uint8_t *p) {
+  return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+// Fill the RBD array with each RX buffer's physical address (>>8, 256B-aligned)
+// and arm the FH RX channel. Mirrors itlwm iwm_nic_rx_legacy_init.
+inline void arm_rx_ring(HwAccess &hw, const RxAliveRing &ring, BringUpLog &log) {
+  using namespace regs;
+  uint32_t *rbd = reinterpret_cast<uint32_t *>(ring.rbd->va);
+  for (size_t i = 0; i < ring.rb_count; ++i) {
+    const uint64_t pa = ring.buffers->pa + i * dma::kDmaPageBytes;
+    rbd[i] = static_cast<uint32_t>(pa >> 8);
+  }
+  // Clear the RX status block so stale data cannot be mistaken for a packet.
+  std::memset(ring.status->va, 0, dma::kDmaPageBytes);
+  std::memset(ring.buffers->va, 0, ring.rb_count * dma::kDmaPageBytes);
+  const auto plan = dma::arm_rx(ring.status->pa, ring.rbd->pa);
+  for (const auto &w : plan.writes) hw.write32(w.offset, w.value);
+  log.add("rx: armed " + std::to_string(ring.rb_count) +
+          " RBs (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
+              static_cast<unsigned long long>(ring.status->pa)); return std::string(b); }() + ")");
+}
+
+// Scan the RX buffers for an IWM_ALIVE packet and parse its alive_resp payload.
+// RX packet layout inside a 4 KiB RB: [len_n_flags:4][code:1][flags:1][idx:1]
+// [qid:1][payload...]; frame length = len_n_flags & 0x3fff, payload len = len-4.
+inline bool read_alive_packet(const RxAliveRing &ring, hw::AliveInfo &ai,
+                              std::string &error, BringUpLog &log) {
+  using namespace regs;
+  const uint8_t *st = ring.status->va;
+  const uint16_t closed = rd16le(st + 0), finished = rd16le(st + 4);
+  log.add("rx: status closed_rb=" + std::to_string(closed) +
+          " finished_rb=" + std::to_string(finished));
+  for (size_t i = 0; i < ring.rb_count; ++i) {
+    const uint8_t *rb = ring.buffers->va + i * dma::kDmaPageBytes;
+    const uint32_t lnf = rd32le(rb);
+    const uint32_t frame_len = lnf & 0x3FFFu;
+    if (frame_len < 8 || frame_len > dma::kDmaPageBytes) continue;
+    if (lnf == 0xFFFFFFFFu || (lnf & 0x55550000u) == 0x55550000u) continue;
+    const uint8_t code = rb[4];
+    if (code != NOTIF_ALIVE) continue;
+    const size_t payload_len = frame_len - 4; // minus iwm_cmd_header
+    log.add("rx: IWM_ALIVE in RB " + std::to_string(i) +
+            " frame_len=" + std::to_string(frame_len) +
+            " payload=" + std::to_string(payload_len));
+    return hw::parse_alive(rb + 8, payload_len, ai, error);
+  }
+  error = "no IWM_ALIVE packet found in RX buffers (closed_rb=" +
+          std::to_string(closed) + ")";
+  return false;
+}
+
 // iwm_set_hw_ready: assert NIC_READY in HW_IF_CONFIG, wait for the hardware to
 // acknowledge it, then tell the uCode the driver is alive via the mailbox.
 inline bool set_hw_ready(HwAccess &hw) {
@@ -261,7 +330,8 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
 // Top-level staged bring-up. `scratch` must be a locked, mapped DMA buffer of
 // at least FH_MEM_TB_MAX_LENGTH bytes supplied by the caller (AWE pool).
 inline Result bring_up(HwAccess &hw, const FwImage &image,
-                       const dma::DmaBuf &scratch) {
+                       const dma::DmaBuf &scratch,
+                       const RxAliveRing *rx_ring = nullptr) {
   using namespace regs;
   Result r;
   std::string &error = r.error;
@@ -330,6 +400,12 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
   r.log.add("fw: interrupts enabled (CSR_INT_MASK=0x" +
             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", CSR_INI_SET_MASK); return std::string(b); }() + ")");
 
+  // 5b. Arm the RX ring so the uCode's IWM_ALIVE notification has a buffer to
+  // land in. Without this the ALIVE bit still fires but the response packet
+  // has nowhere to go and the shared-SRAM read below returns garbage.
+  if (rx_ring && rx_ring->ready()) arm_rx_ring(hw, *rx_ring, r.log);
+  else r.log.add("rx: no RX ring supplied; ALIVE response cannot be parsed");
+
   // 6. Release reset: the ucode boots and drives MAC_CLOCK_READY/ALIVE.
   hw.write32(CSR_RESET, 0);
   r.log.add("fw: CSR_RESET released (ucode start)");
@@ -347,16 +423,27 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
   if (!alive) { error = "ALIVE interrupt timeout after firmware load"; r.stage = Result::Failed; return r; }
   r.stage = Result::Alive;
 
-  // 7. Ready = parse the alive response from the shared SRAM window (the
-  // caller supplies it via set_sram_window before calling bring_up).
-  uint8_t raw[44] = {};
-  if (!hw.read_sram(regs::ALIVE_OFF, raw, sizeof(raw))) {
-    error = "cannot read alive response from SRAM window"; r.stage = Result::Failed; return r;
-  }
+  // 7. Ready = parse the alive response. The uCode posts it as an RX packet,
+  // so give the DMA a few polls to land it, then scan the RX buffers.
   hw::AliveInfo ai;
-  if (!hw::parse_alive(raw, sizeof(raw), ai, error)) { r.stage = Result::Failed; return r; }
+  if (rx_ring && rx_ring->ready()) {
+    bool got = false;
+    for (unsigned p = 0; p < 200 && !got; ++p) {
+      got = read_alive_packet(*rx_ring, ai, error, r.log);
+      if (!got) sleep_us(500);
+    }
+    if (!got) { r.stage = Result::Alive; return r; } // ALIVE bit came, packet not parsed
+  } else {
+    // Legacy path (offline selftest): the caller supplies a shared SRAM mirror.
+    uint8_t raw[44] = {};
+    if (!hw.read_sram(regs::ALIVE_OFF, raw, sizeof(raw))) {
+      error = "cannot read alive response from SRAM window"; r.stage = Result::Failed; return r;
+    }
+    if (!hw::parse_alive(raw, sizeof(raw), ai, error)) { r.stage = Result::Failed; return r; }
+  }
   r.log.add("ready: alive status=0xCAFE api=" + std::to_string(ai.api_major) + "." +
-            std::to_string(ai.api_minor));
+            std::to_string(ai.api_minor) + " scd=0x" +
+            [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", ai.scd_base_ptr); return std::string(b); }());
   r.stage = Result::Ready;
   return r;
 }
