@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +26,7 @@
 #include "iwm_fwload.h"
 #include "iwm_proxy.h"
 #include "iwm_probe.h"
+#include "iwm_session.h"
 #include "pipe_server.h"
 #include "radio_link.h"
 
@@ -539,6 +542,28 @@ int main(int argc, char **argv) {
   std::atomic<bool> ready{false}, failed{false};
   const uint8_t address[6] = {0x00, 0x16, 0xea, 0x31, 0x65, 0x01};
 
+  // Real-hardware session (non-scaffold): owns the DMA pool + live card. RX
+  // frames are copied from the session (its pointers are only valid until the
+  // next poll) into this queue, fully radiotap-framed, then drained by the
+  // main loop into pipe.queue_rx(). Scaffold builds leave it null.
+  std::unique_ptr<iwm::IwmRadioSession> session;
+  std::mutex rxq_mutex;
+  std::deque<std::vector<uint8_t>> rx_queue;
+  auto enqueue_rx = [&](const iwm::MonFrame &f) {
+    if (f.len == 0 || f.len > RADIO_LINK_MAX_PAYLOAD) return;
+    constexpr size_t kRt = 10;
+    uint8_t rt[kRt] = {0, 0, kRt, 0};
+    const uint32_t present = (1u << 1) | (1u << 5); // flags + signal
+    std::memcpy(rt + 4, &present, 4);
+    rt[9] = static_cast<uint8_t>(f.dbm);
+    std::vector<uint8_t> frame;
+    frame.reserve(kRt + f.len);
+    frame.insert(frame.end(), rt, rt + kRt);
+    frame.insert(frame.end(), f.data, f.data + f.len);
+    std::lock_guard<std::mutex> lock(rxq_mutex);
+    rx_queue.push_back(std::move(frame));
+  };
+
   std::thread stdin_thread([&] {
     char line[128];
     while (!stopping() && std::fgets(line, sizeof(line), stdin)) {
@@ -549,7 +574,64 @@ int main(int argc, char **argv) {
     }
   });
 
+  // Drain captured frames to the pipe independently of the command loop (the
+  // latter blocks in read_exact). queue_rx/flush_send are mutex-protected.
+  std::thread rx_flush_thread([&] {
+    while (!stopping()) {
+      std::vector<std::vector<uint8_t>> batch;
+      {
+        std::lock_guard<std::mutex> lock(rxq_mutex);
+        while (!rx_queue.empty()) {
+          batch.push_back(std::move(rx_queue.front()));
+          rx_queue.pop_front();
+        }
+      }
+      if (!batch.empty() && pipe.connected()) {
+        bool any = false;
+        for (const auto &frame : batch) {
+          // frame = [radiotap:10][802.11...]; split for queue_rx.
+          if (frame.size() > 10)
+            any |= pipe.queue_rx({frame.data(), 10}, {frame.data() + 10, frame.size() - 10});
+        }
+        if (any) pipe.flush_send();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+  });
+
   std::thread device_thread([&] {
+    if (!opt.scaffold) {
+      // Real hardware: run the verified bring-up + monitor path and drive RX.
+      if (opt.firmware_dir.empty()) {
+        log_line("bring-up failed: real mode requires --firmware DIR");
+        failed = true; g_stop = true; return;
+      }
+      auto s = std::unique_ptr<iwm::IwmRadioSession>(
+          new iwm::IwmRadioSession([](const std::string &line) { log_line(line); }));
+      std::string error;
+      if (!s->open(opt.firmware_dir, static_cast<uint8_t>(opt.channel), opt.width,
+                   address, error)) {
+        log_line("bring-up failed: " + error);
+        failed = true; g_stop = true; return;
+      }
+      session = std::move(s);
+      ready = true;
+      log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
+      uint64_t total_rx = 0;
+      while (!stopping()) {
+        int n = session->poll(enqueue_rx);
+        if (n) {
+          total_rx += n;
+          if (total_rx <= 5 || total_rx % 100 == 0)
+            log_line("rx: delivered " + std::to_string(total_rx) + " frame(s)");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      session->stop();
+      return;
+    }
+
+    // Scaffold: no hardware, keep the pipe/launch grammar testable.
     RadioOpenOptions open_opts;
     open_opts.firmware_dir = opt.firmware_dir;
     open_opts.country = opt.country;
@@ -576,7 +658,9 @@ int main(int argc, char **argv) {
 
   while (!ready && !failed && !stopping()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   if (failed) {
+    g_stop = true;
     device_thread.join();
+    rx_flush_thread.join();
     stdin_thread.detach();
     return 1;
   }
@@ -629,6 +713,7 @@ int main(int argc, char **argv) {
 
   g_stop = true;
   device_thread.join();
+  rx_flush_thread.join();
   stdin_thread.detach();
   return 0;
 }
