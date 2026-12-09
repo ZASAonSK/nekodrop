@@ -35,22 +35,26 @@ namespace iwm {
 constexpr uint32_t kIwmTlvUcodeMagic = 0x0A4C5749u; // "IWL\n"
 constexpr size_t kFwHeaderSize = 88; // zero+magic+64+ver+build+ignore
 
-// TLV types from itlwm/if_iwmreg.h relevant to a first bring-up.
+// TLV types from itlwm/if_iwmreg.h (exact #define values). An earlier version
+// of this table was off by one: SEC_RT was 18 (really FLAGS) and SEC_INIT was
+// 19 (really SEC_RT), so we uploaded the runtime ucode but NEVER the INIT
+// ucode -- which is why the card reached ALIVE yet ignored host commands.
 enum class UcodeTlv : uint32_t {
-  ProbeMaxLen = 12,
-  Pan = 13,
-  Flags = 14,
-  ValidTxAnt = 16,
-  ValidRxAnt = 17,
-  SecRt = 18,
-  SecInit = 19,
-  SecWowlan = 20,
-  CalibLoc = 21,
+  ProbeMaxLen = 6,
+  Pan = 7,
+  Flags = 18,
+  SecRt = 19,          // IWM_UCODE_TLV_SEC_RT   -> runtime ucode
+  SecInit = 20,        // IWM_UCODE_TLV_SEC_INIT  -> INIT ucode (needed for cmds)
+  SecWowlan = 21,
   DefCalib = 22,
-  PhySku = 27,
-  FwVersion = 28,
-  SecRtUsniffer = 26,
-  NumOfCpu = 35,
+  PhySku = 23,
+  SecureSecRt = 24,
+  SecureSecInit = 25,
+  NumOfCpu = 27,
+  EnabledCapabilities = 30,
+  Paging = 32,
+  SecRtUsniffer = 34,
+  FwVersion = 36,
 };
 
 // Version word bit fields (IWM_UCODE_MAJOR/MINOR/API/SERIAL).
