@@ -26,7 +26,8 @@ $tOut = Join-Path $build 't.out'
 $tErr = Join-Path $build 't.err'
 $oldEa = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& "$build\iwm_selftest.exe" > $tOut 2> $tErr
+$se = "$build\iwm_selftest.exe"
+& cmd /c "`"$se`" > `"$tOut`" 2> `"$tErr`""
 $tExit = $LASTEXITCODE
 $ErrorActionPreference = $oldEa
 Get-Content -LiteralPath $tOut -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::error::TEST|$_" }
