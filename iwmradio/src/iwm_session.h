@@ -444,7 +444,15 @@ class IwmRadioSession {
   }
 
   void stop() {
-    if (!_open) return;
+    // Always quiesce the firmware, even if open() failed partway through:
+    // leaving the uCode running while the daemon exits makes the vendor
+    // driver fail to start on restore (Windows Code 10). stop_device is
+    // idempotent and safe on a partially-initialised card.
+    if (_access.is_open()) {
+      fwload::BringUpLog stop_log;
+      fwload::stop_device(_access, stop_log);
+      for (const auto &line : stop_log.lines) L(line);
+    }
     _open = false;
     _cmd.reset();
     // ProxyHwAccess::arm_close_ops registered a process-exit hook that tears
