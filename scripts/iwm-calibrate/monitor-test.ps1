@@ -60,41 +60,30 @@ try {
   Say $st
 
   Say "--- running iwmradio monitor on channel $Channel for $Seconds seconds ---"
-  $lines = New-Object 'System.Collections.Generic.List[string]'
-  $proc = New-Object System.Diagnostics.Process
-  $proc.StartInfo.FileName = $radio
-  $proc.StartInfo.UseShellExecute = $false
-  $proc.StartInfo.CreateNoWindow = $true
-  $proc.StartInfo.RedirectStandardInput = $true
-  $proc.StartInfo.RedirectStandardOutput = $true
-  $proc.StartInfo.RedirectStandardError = $true
-  $proc.StartInfo.WorkingDirectory = Split-Path -Parent $radio
-  [void]$proc.StartInfo.ArgumentList.Add($Channel.ToString())
-  [void]$proc.StartInfo.ArgumentList.Add('--width')
-  [void]$proc.StartInfo.ArgumentList.Add('20')
-  [void]$proc.StartInfo.ArgumentList.Add('--firmware')
-  [void]$proc.StartInfo.ArgumentList.Add($fwDir)
-  $proc.add_ErrorDataReceived({ param($sender, $e) if ($e.Data) { $lines.Add($e.Data) } })
-  $proc.add_OutputDataReceived({ param($sender, $e) if ($e.Data) { $lines.Add($e.Data) } })
-  [void]$proc.Start()
-  $proc.BeginErrorReadLine()
-  $proc.BeginOutputReadLine()
-
-  Start-Sleep -Seconds $Seconds
-  if (-not $proc.HasExited) {
-    $proc.StandardInput.WriteLine('quit')
-    $proc.StandardInput.Flush()
+  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+  # --run-seconds makes the daemon stop itself; direct invocation avoids
+  # Start-Process, which is blocked in some managed PowerShell environments.
+  Say "[DEBUG] starting: $radio $Channel --width 20 --firmware $fwDir --run-seconds $Seconds"
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $daemonExit = -1
+  try {
+    & $radio $Channel --width 20 --firmware $fwDir --run-seconds $Seconds 2> $log
+    $daemonExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
   }
-  if (-not $proc.WaitForExit(10000)) { $proc.Kill(); $proc.WaitForExit(5000) }
-  Start-Sleep -Milliseconds 300
-  $lines | Set-Content -LiteralPath $log -Encoding UTF8
-  foreach ($line in $lines) { Say $line }
+  if (Test-Path -LiteralPath $log) {
+    Get-Content -LiteralPath $log | ForEach-Object { Say $_ }
+  } else {
+    Say '[WARN] daemon produced no stderr log'
+  }
   Say ''
-  Say "log: $log  (daemon exit=$($proc.ExitCode))"
+  Say "log: $log  (daemon exit=$daemonExit)"
 }
 catch {
   Say ''
-  Say '[ERROR] ' + $_.Exception.Message
+  Say '[ERROR] ' + ($_ | Format-List * | Out-String)
   Say '  will still restore the card. Please send this output back.'
 }
 finally {

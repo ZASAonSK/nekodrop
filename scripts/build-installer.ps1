@@ -1,6 +1,6 @@
 # Builds every part of nekodrop, stages it in build\stage, and makes
 # build\nekodrop-<version>-setup.exe with Inno Setup 6 (or a zip without it).
-#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-iwm.exe (iwm scaffold, inactive),
+#   radio\    nekodrop-radio.exe (Intel) + Intel firmware, nekodrop-radio-iwm.exe (Intel 7000/iwm),
 #             nekodrop-radio-rtl.exe (RTL8852CE), nekodrop-radio-rtw89.exe (RTL8922AE) + Realtek firmware,
 #             nekodrop-radio-mt.exe (MT7902) + nekodrop-radio-mtk.exe (MT7922/MT7921) + MediaTek firmware
 #   awdl\     awdld.exe (winawdl's AWDL daemon, OWL) + wintun.dll
@@ -26,12 +26,11 @@ New-Item -ItemType Directory -Force "$stage\radio\firmware" | Out-Null
 Copy-Item "$repo\build\iwxradio\winawdl_radio.exe" "$stage\radio\nekodrop-radio.exe"
 Copy-Item "$repo\build\iwxradio\firmware\*" "$stage\radio\firmware\"
 
-# Intel 7000-series scaffold (Stage 2). Built so CI checks the new daemon,
-# but the 3165 profile is inactive, so setup never takes the card yet.
-'radio (Intel iwm scaffold)'
+# Intel 7000-series (iwm) monitor/inject backend for AC 3165.
+'radio (Intel iwm)'
 & "$PSScriptRoot\build-radio-iwm.ps1" | Out-Null
 Copy-Item "$repo\build\iwmradio\nekodrop-radio-iwm.exe" "$stage\radio\"
-# Stage 3 firmware containers for the (still inactive) 3165/3168 backend.
+# Firmware containers for the 3165/3168 backend.
 if (Test-Path "$repo\build\iwmradio\firmware") {
   Copy-Item "$repo\build\iwmradio\firmware" "$stage\radio\iwm-firmware" -Recurse -Force
 }

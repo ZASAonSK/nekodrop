@@ -52,6 +52,7 @@ struct Options {
   bool fw_bringup = false;
   bool post_alive = false;
   bool cmd_test = false;
+  unsigned run_seconds = 0;
   bool verbose = false;
 };
 
@@ -83,6 +84,9 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.post_alive = true;
     } else if (std::strcmp(a, "--cmd-test") == 0) {
       o.cmd_test = true;
+    } else if (std::strcmp(a, "--run-seconds") == 0 && i + 1 < argc) {
+      o.run_seconds = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
+      if (o.run_seconds == 0 || o.run_seconds > 3600) return false;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -510,7 +514,8 @@ int main(int argc, char **argv) {
                  "  --hw-probe  one-shot read-only diagnostic on a real bound card\n"
                  "  --fw-bringup staged firmware upload + alive on a real bound card (needs --firmware)\n"
                  "  --post-alive with --fw-bringup: configure SCD scheduler + DMA channels after READY\n"
-                 "  --cmd-test  with --fw-bringup: send TX_ANT host command, verify reply round-trip\n",
+                 "  --cmd-test  with --fw-bringup: send TX_ANT host command, verify reply round-trip\n"
+                 "  --run-seconds N  stop the pipe daemon automatically after N seconds (diagnostics)\n",
                  argv[0]);
     return 2;
   }
@@ -529,6 +534,14 @@ int main(int argc, char **argv) {
   }
   if (opt.hw_probe) return run_hw_probe();
   SetConsoleCtrlHandler(on_console, TRUE);
+  if (opt.run_seconds) {
+    // Diagnostics use this instead of stdin "quit": the named-pipe wait is not
+    // interruptible, so a timer is the only reliable way to end a headless run.
+    std::thread([](unsigned seconds) {
+      std::this_thread::sleep_for(std::chrono::seconds(seconds));
+      g_stop = true;
+    }, opt.run_seconds).detach();
+  }
 
   const auto stopping = [] { return g_stop.load(); };
   PipeServer pipe(RADIO_LINK_PIPE_NAME, stopping);
