@@ -48,9 +48,7 @@ int main() {
   static_assert(radio::validate_capabilities(IwmDevice::kCapabilities), "iwm capabilities invalid");
 
   int failed = 0;
-  std::setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered: a crash still shows progress
   auto check = [&](bool ok, const char *what) {
-    std::printf("check: %s\n", what);
     if (!ok) {
       std::fprintf(stderr, "FAIL: %s\n", what);
       ++failed;
@@ -472,8 +470,9 @@ int main() {
           "cmd: large command stays in one TB");
     check(tfd_ring[iwm::dma::kTfdBytes + 3] == 1,
           "cmd: num_tbs=1 for command");
-    // hi_n_len = total << 4; low byte at TFD+4, next at TFD+5.
-    check(tfd_ring[iwm::dma::kTfdBytes + 5] == ((4 + 64) << 4) >> 8,
+    // TB0 starts at offset 4 (kTfdTbOff); hi_n_len is bytes [4..5] of the TB
+    // => TFD offsets 8..9. hi_n_len = total << 4.
+    check(tfd_ring[iwm::dma::kTfdBytes + 9] == (((4 + 64) << 4) >> 8),
           "cmd: TB0 length encoded as (hdr+payload)<<4");
   }
   // Response matching from a synthetic RX buffer holding two packets; the
