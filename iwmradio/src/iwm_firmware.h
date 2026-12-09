@@ -95,7 +95,7 @@ struct FwImage {
   // decoded, matching itlwm's iwm_read_firmware().
   uint32_t phy_config = 0;                    // UCODE_TLV_PHY_SKU
   uint32_t api_flags = 0;                     // API_CHANGES_SET index 0
-  uint32_t capa_flags[2] = {0, 0};            // ENABLED_CAPABILITIES indexes
+  uint32_t capa_flags[3] = {0, 0, 0};         // ENABLED_CAPABILITIES indexes
   CalibConfig default_calib[4];               // DEF_CALIB, indexed by ucode type
 
   bool valid() const { return !bytes.empty(); }
@@ -171,7 +171,7 @@ inline bool parse_firmware(const std::vector<uint8_t> &buffer, FwImage &out,
       break;
     case UcodeTlv::EnabledCapabilities: {
       const uint32_t idx = length >= 4 ? le32(0) : 0;
-      if (length >= 8 && idx < 2) out.capa_flags[idx] = le32(4);
+      if (length >= 8 && idx < 3) out.capa_flags[idx] = le32(4);
       break;
     }
     case UcodeTlv::DefCalib:

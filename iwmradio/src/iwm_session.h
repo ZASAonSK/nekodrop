@@ -283,6 +283,25 @@ class IwmRadioSession {
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
                         "PHY_CONTEXT", error)) return false;
     }
+    // LAR firmware (AC 3168, API 29) keeps the radio off every channel until
+    // it has a regulatory domain; the 3165's 7265-17 ucode has no LAR. Like
+    // iwm_init_hw / iwl_mvm_init_mcc, ask for the world domain "ZZ" before
+    // the binding tunes the PHY. MCC_UPDATE_CMD (0xC8): {le16 mcc ('Z'<<8|'Z'),
+    // u8 source_id, u8 reserved} (v1, 4 B) or + key + 5 reserved dwords
+    // (v2, 28 B) when the ucode has LAR_SUPPORT_V3 (capa 73).
+    if (_image.capa_flags[0] & (1u << 1)) {
+      const bool v3 = (_image.capa_flags[2] & (1u << 9)) != 0;
+      const bool get_current = (_image.api_flags & (1u << 9)) ||   // API_WIFI_MCC_UPDATE
+                               (_image.capa_flags[0] & (1u << 29)); // CAPA_LAR_MULTI_MCC
+      uint8_t mcc[28] = {};
+      mcc[0] = 'Z';
+      mcc[1] = 'Z';
+      mcc[2] = get_current ? 0x10 /* MCC_SOURCE_GET_CURRENT */ : 0x00 /* OLD_FW */;
+      if (!send_checked(0xC8, mcc, v3 ? 28 : 4,
+                        v3 ? "MCC_UPDATE ZZ (v2)" : "MCC_UPDATE ZZ (v1)", error)) return false;
+      // The reply (channel list) is not needed; give the ucode time to apply it.
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
