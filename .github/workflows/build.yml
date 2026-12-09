@@ -14,7 +14,9 @@ on:
       - 'mtradio/src/dma.cpp'
       - 'mtradio/src/dma.h'
       - 'iwxradio/src/**'
+      - 'iwmradio/**'
       - 'rtw89radio/**'
+      - 'scripts/build-radio-iwm.ps1'
       - 'scripts/build-radio-rtw89.ps1'
       - 'scripts/fetch-deps.ps1'
       - 'scripts/toolchain.ps1'
@@ -27,6 +29,14 @@ permissions:
   contents: read
   actions: read
 jobs:
+  iwm:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Intel 7000-series (iwm) scaffold and self-test
+        shell: pwsh
+        run: .\scripts\build-radio-iwm.ps1
   rtw89:
     if: github.event_name == 'pull_request'
     runs-on: windows-2025
