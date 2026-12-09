@@ -30,6 +30,9 @@
 
 namespace iwm::cmd {
 
+// HwAccess lives in iwm::hw; bring the helpers we need into scope.
+using hw::HwAccess;
+
 // ---- Narrow command header (struct iwm_cmd_header, 4 bytes) ----
 struct CmdHeader {
   uint8_t code = 0;  // command opcode (low byte)
@@ -171,5 +174,72 @@ inline bool find_response(const uint8_t *rb, size_t rb_bytes,
   }
   return false;
 }
+
+// ---- Command channel: sends commands through queue 9 and waits for replies -
+// Holds two DMA regions prepared by the caller from the AWE pool:
+//   cmd_ring  : kCmdQueueEntries * kTfdBytes  (gen2 TFD descriptors, 256B-aligned)
+//   cmd_slots : kCmdQueueEntries * 4096       (one page per in-flight command)
+// Replies arrive as RX packets in the caller's RxAliveRing receive buffers;
+// find_response() scans those buffers for the (qid, idx) we are waiting on.
+class CommandChannel {
+ public:
+  CommandChannel(HwAccess &hw, const dma::DmaBuf &cmd_ring,
+                 const dma::DmaBuf &cmd_slots)
+      : _hw(hw), _ring(cmd_ring), _slots(cmd_slots) {}
+
+  // Program the command queue's TFD ring base. Called after apm_init, before
+  // firmware upload (itlwm iwm_nic_tx_init runs inside iwm_nic_init there).
+  void program_base() {
+    _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
+                static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
+  }
+
+  // Send a narrow command and optionally wait for its generic reply.
+  // `rb`/`rb_count` are the RX receive buffers to scan for the response.
+  uint32_t send(uint8_t code, uint8_t flags, const uint8_t *payload,
+                size_t payload_len, bool want_resp,
+                const dma::DmaSegment &rx_buffers, size_t rb_count,
+                std::string &error) {
+    using namespace fwload;
+    const uint8_t idx = static_cast<uint8_t>(_cur & 0xFF);
+    uint8_t *slot_va = _slots.va + size_t(idx) * dma::kDmaPageBytes;
+    const uint64_t slot_pa = _slots.pa + size_t(idx) * dma::kDmaPageBytes;
+
+    PreparedCmd pc;
+    if (!prepare_command(slot_va, dma::kDmaPageBytes, _ring.va, _ring.size,
+                         idx, idx, code, flags, payload, payload_len,
+                         slot_pa, pc, error)) {
+      return 0xFFFFFFFFu;
+    }
+
+    if (!nic_lock(_hw)) { error = "cmd: nic_lock failed"; return 0xFFFFFFFFu; }
+    _hw.write32(regs::FH_MEM_CBBC_QUEUE(kCmdQueue),
+                static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
+    _hw.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
+    nic_unlock(_hw);
+    _cur = (_cur + 1) % kCmdQueueEntries;
+
+    if (!want_resp) return 0;
+    // Poll the RX buffers for a reply echoing (qid=9, idx).
+    for (unsigned p = 0; p < 2000; ++p) {
+      for (size_t b = 0; b < rb_count; ++b) {
+        CmdResponse resp;
+        if (find_response(rx_buffers.va + b * dma::kDmaPageBytes,
+                          dma::kDmaPageBytes, kCmdQueue, idx, resp)) {
+          return resp.status;
+        }
+      }
+      sleep_us(500);
+    }
+    error = "cmd: no response for code 0x" + std::to_string(code);
+    return 0xFFFFFFFFu;
+  }
+
+ private:
+  HwAccess &_hw;
+  dma::DmaBuf _ring;
+  dma::DmaBuf _slots;
+  unsigned _cur = 0;
+};
 
 } // namespace iwm::cmd

@@ -354,7 +354,8 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
 // at least FH_MEM_TB_MAX_LENGTH bytes supplied by the caller (AWE pool).
 inline Result bring_up(HwAccess &hw, const FwImage &image,
                        const dma::DmaBuf &scratch,
-                       const RxAliveRing *rx_ring = nullptr) {
+                       const RxAliveRing *rx_ring = nullptr,
+                       uint64_t cmd_ring_pa = 0) {
   using namespace regs;
   Result r;
   std::string &error = r.error;
@@ -379,6 +380,16 @@ inline Result bring_up(HwAccess &hw, const FwImage &image,
   // 3. apm_init -> MAC_CLOCK_READY.
   if (!apm_init(hw, r.log, error)) { r.stage = Result::Failed; return r; }
   r.stage = Result::ApmDone;
+
+  // 2b. iwm_nic_tx_init: program the command queue's TFD ring base (CBBC)
+  // before firmware upload, exactly where itlwm sets it inside iwm_nic_init.
+  if (cmd_ring_pa) {
+    hw.write32(regs::FH_MEM_CBBC_QUEUE(9),
+               static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu));
+    r.log.add("nic: command queue 9 CBBC=0x" +
+              [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
+                    static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
+  }
 
   // 3. start_fw preamble: ack, clear rfkill handshake, enable fwload IRQ.
   hw.write32(CSR_INT, 0xFFFFFFFF);

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "iwm_device.h"
+#include "iwm_cmd.h"
 #include "iwm_dma_pool.h"
 #include "iwm_firmware.h"
 #include "iwm_fwload.h"
@@ -47,6 +48,7 @@ struct Options {
   bool hw_probe = false;
   bool fw_bringup = false;
   bool post_alive = false;
+  bool cmd_test = false;
   bool verbose = false;
 };
 
@@ -76,6 +78,8 @@ bool parse_options(int argc, char **argv, Options &o) {
       o.fw_bringup = true;
     } else if (std::strcmp(a, "--post-alive") == 0) {
       o.post_alive = true;
+    } else if (std::strcmp(a, "--cmd-test") == 0) {
+      o.cmd_test = true;
     } else if (std::strcmp(a, "--verbose") == 0) {
       o.verbose = true;
     } else {
@@ -90,7 +94,8 @@ bool parse_options(int argc, char **argv, Options &o) {
 // alive/ready, logging every stage's CSR state. This is the gate before a real
 // monitor-mode port: it proves the card accepts its firmware. It does NOT start
 // the radio pipe or transmit frames.
-int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive) {
+int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive,
+                   bool do_cmd_test) {
   log_line("fw-bringup: opening register proxy (driver must be bound to the card)");
   RegProxy proxy;
   std::string error;
@@ -180,6 +185,20 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive) {
                              kRxRb, 1});
   // 1 KiB-aligned host-DMA buffer for the SCD ring base used by post_alive.
   layout.segments.push_back({"sched", iwm::dma::kDmaPageBytes, 1, 1});
+  // Host-command channel (--cmd-test): command queue 9 TFD ring
+  // (256 x 128 B = 32 KiB, needs a contiguous run) plus one 4 KiB page per
+  // command slot (independent pages, no contiguity needed). A 4 KiB page is
+  // already 256 B aligned, which is all CBBC_QUEUE(pa>>8) requires.
+  if (do_cmd_test) {
+    const size_t ring_pages =
+        iwm::dma::detail::pages_for(iwm::cmd::kCmdQueueEntries * iwm::dma::kTfdBytes);
+    layout.segments.push_back({"cmd-ring",
+                               iwm::cmd::kCmdQueueEntries * iwm::dma::kTfdBytes,
+                               ring_pages, ring_pages});
+    layout.segments.push_back({"cmd-slots",
+                               iwm::cmd::kCmdQueueEntries * iwm::dma::kDmaPageBytes,
+                               iwm::cmd::kCmdQueueEntries, 1});
+  }
   if (!pool.map(layout, error)) {
     log_line("fw-bringup: AWE map failed: " + error);
     return 1;
@@ -200,7 +219,12 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive) {
   rx_ring.rb_count = kRxRb;
   log_line("fw-bringup: RX ring ready=" + std::string(rx_ring.ready() ? "yes" : "no"));
 
-  iwm::fwload::Result r = iwm::fwload::bring_up(access, image, scratch, &rx_ring);
+  const iwm::dma::DmaSegment *cmd_ring_seg = find_seg("cmd-ring");
+  uint64_t cmd_ring_pa = 0;
+  if (cmd_ring_seg && cmd_ring_seg->mapped()) cmd_ring_pa = cmd_ring_seg->pa;
+
+  iwm::fwload::Result r =
+      iwm::fwload::bring_up(access, image, scratch, &rx_ring, cmd_ring_pa);
   for (const auto &line : r.log.lines) log_line(line);
   log_line("fw-bringup: stage=" + std::to_string(static_cast<int>(r.stage)) +
            " result=" + (r.ok() ? "READY" : "NOT READY"));
@@ -228,6 +252,39 @@ int run_fw_bringup(const std::string &firmware_dir, bool do_post_alive) {
     log_line("post-alive: OK (SCD + DMA channels configured)");
   } else {
     log_line("post-alive: skipped (pass --post-alive to configure SCD/DMA)");
+  }
+
+  // --cmd-test: prove the host-command channel works on the real card by
+  // sending TX_ANT_CONFIGURATION (0x98) and waiting for its generic reply.
+  // This is the first command in itlwm's init sequence, so a round-trip here
+  // unlocks the rest of the init/monitor command path.
+  if (do_cmd_test) {
+    const iwm::dma::DmaSegment *cmd_slots_seg = find_seg("cmd-slots");
+    if (!cmd_ring_seg || !cmd_ring_seg->mapped() ||
+        !cmd_slots_seg || !cmd_slots_seg->mapped()) {
+      log_line("cmd-test: command DMA regions not mapped");
+      return 1;
+    }
+    const iwm::dma::DmaBuf cmd_ring{cmd_ring_seg->va, cmd_ring_seg->pa,
+                                    cmd_ring_seg->bytes};
+    const iwm::dma::DmaBuf cmd_slots{cmd_slots_seg->va, cmd_slots_seg->pa,
+                                     cmd_slots_seg->bytes};
+    iwm::cmd::CommandChannel channel(access, cmd_ring, cmd_slots);
+    channel.program_base();
+    log_line("cmd-test: command queue 9 programmed, sending TX_ANT_CONFIGURATION");
+
+    const uint8_t ant_payload[4] = {0x03, 0, 0, 0}; // valid TX antenna bitmask
+    std::string cerr;
+    const uint32_t status =
+        channel.send(0x98, 0, ant_payload, sizeof(ant_payload), true,
+                     *rx_ring.buffers, rx_ring.rb_count, cerr);
+    if (status == 0xFFFFFFFFu) {
+      log_line("cmd-test: FAILED: " + cerr);
+      return 1;
+    }
+    log_line("cmd-test: TX_ANT reply status=0x" +
+             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", status); return std::string(b); }());
+    log_line("cmd-test: OK (host command round-trip verified)");
   }
   return 0;
 }
@@ -385,7 +442,8 @@ int main(int argc, char **argv) {
                  "  --hw-skeleton runs the CSR alive/ready + DMA plan on a memory mirror\n"
                  "  --hw-probe  one-shot read-only diagnostic on a real bound card\n"
                  "  --fw-bringup staged firmware upload + alive on a real bound card (needs --firmware)\n"
-                 "  --post-alive with --fw-bringup: configure SCD scheduler + DMA channels after READY\n",
+                 "  --post-alive with --fw-bringup: configure SCD scheduler + DMA channels after READY\n"
+                 "  --cmd-test  with --fw-bringup: send TX_ANT host command, verify reply round-trip\n",
                  argv[0]);
     return 2;
   }
@@ -400,7 +458,7 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "--fw-bringup requires --firmware DIR\n");
       return 2;
     }
-    return run_fw_bringup(opt.firmware_dir, opt.post_alive);
+    return run_fw_bringup(opt.firmware_dir, opt.post_alive, opt.cmd_test);
   }
   if (opt.hw_probe) return run_hw_probe();
   SetConsoleCtrlHandler(on_console, TRUE);
