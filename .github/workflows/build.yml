@@ -34,13 +34,18 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch Intel 7000-series (iwm) firmware
+        shell: pwsh
+        run: .\scripts\fetch-deps.ps1 -IwmOnly
       - name: Build Intel 7000-series (iwm) scaffold and self-test
         shell: pwsh
         run: .\scripts\build-radio-iwm.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: iwm-scaffold
-          path: build/iwmradio/*.exe
+          path: |
+            build/iwmradio/*.exe
+            build/iwmradio/firmware/*
           if-no-files-found: error
   rtw89:
     if: github.event_name == 'pull_request'

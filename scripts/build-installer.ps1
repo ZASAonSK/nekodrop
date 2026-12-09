@@ -31,6 +31,10 @@ Copy-Item "$repo\build\iwxradio\firmware\*" "$stage\radio\firmware\"
 'radio (Intel iwm scaffold)'
 & "$PSScriptRoot\build-radio-iwm.ps1" | Out-Null
 Copy-Item "$repo\build\iwmradio\nekodrop-radio-iwm.exe" "$stage\radio\"
+# Stage 3 firmware containers for the (still inactive) 3165/3168 backend.
+if (Test-Path "$repo\build\iwmradio\firmware") {
+  Copy-Item "$repo\build\iwmradio\firmware" "$stage\radio\iwm-firmware" -Recurse -Force
+}
 
 'radio (Realtek RTL8852BE/RTL8852CE)'
 & "$PSScriptRoot\build-radio-rtl.ps1"

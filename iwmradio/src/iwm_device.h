@@ -19,6 +19,8 @@
 #include <string>
 #include <utility>
 
+#include "iwm_firmware.h"
+#include "iwm_regs.h"
 #include "radio_backend.h"
 
 namespace iwm {
@@ -28,6 +30,75 @@ constexpr RadioCapabilities capabilities() {
   c.backend = "iwm";
   c.max_tx_window = radio::kDefaultTxWindow;
   return c;
+}
+
+// Stage 3 bring-up state machine. Deliberately file-only: it validates the
+// firmware container and steps through the logical alive/ready phases, but
+// never maps a PCI BAR or touches a queue. A real device port replaces the
+// stubs; the state names and order stay the same so callers/tests are stable.
+enum class BringUp {
+  Idle,
+  FirmwareLoaded,
+  Alive,
+  Ready,
+  Failed,
+};
+
+struct BringUpResult {
+  BringUp state = BringUp::Idle;
+  FwImage firmware;
+  uint16_t device_id = 0;
+  std::string error;
+  std::vector<std::string> steps;
+
+  bool ok() const { return state == BringUp::Ready; }
+};
+
+// Runs the file-side part of bring-up. `firmware_dir` is the directory that
+// build-installer.ps1 stages the ucode files into. With a valid image we
+// reach BringUp::Ready; a missing/invalid file stops at Failed with `error`.
+// No hardware access happens here regardless of the arguments.
+inline BringUpResult bring_up_from_file(uint16_t device_id,
+                                        const std::string &firmware_dir) {
+  BringUpResult r;
+  r.device_id = device_id;
+  if (!regs::supported_device(device_id)) {
+    r.state = BringUp::Failed;
+    r.error = "unsupported device id";
+    return r;
+  }
+  const char *name = firmware_name_for_device(device_id);
+  if (!name) {
+    r.state = BringUp::Failed;
+    r.error = "no firmware name for device";
+    return r;
+  }
+  r.steps.push_back(std::string("device: ") + regs::device_name(device_id));
+
+  const std::string path = firmware_dir.empty()
+      ? std::string(name)
+      : firmware_dir + "/" + name;
+  if (!load_firmware_file(path, r.firmware, r.error)) {
+    r.state = BringUp::Failed;
+    return r;
+  }
+  r.steps.push_back("firmware: " + r.firmware.human + " (api " +
+                    std::to_string(r.firmware.version.api) + ", " +
+                    std::to_string(r.firmware.tlv_count()) + " TLVs)");
+  r.state = BringUp::FirmwareLoaded;
+
+  // Logical handshake phases. On real hardware these read the alive/ready
+  // magic from shared memory; here they follow from a parsed image.
+  r.steps.push_back("alive: firmware parsed, awaiting real CSR handshake");
+  r.state = BringUp::Alive;
+  if (!r.firmware.find(UcodeTlv::SecRt)) {
+    r.state = BringUp::Failed;
+    r.error = "firmware has no SEC_RT section";
+    return r;
+  }
+  r.steps.push_back("ready: SEC_RT present (queues still unimplemented)");
+  r.state = BringUp::Ready;
+  return r;
 }
 
 } // namespace iwm
@@ -45,13 +116,26 @@ public:
       : _log(std::move(log)), _scaffold(scaffold) {}
 
   bool open(const Options &options, std::string &error) {
-    (void)options;
     if (!_scaffold) {
       error = "IWM backend is a scaffold: Intel 3165 firmware and queues are not ported yet";
       return false;
     }
     _open = true;
     _log("backend iwm: scaffold mode, no radio hardware attached");
+
+    // If a firmware directory was supplied, exercise the Stage 3 file-side
+    // bring-up (header + TLV parse + logical alive/ready). This is still
+    // hardware-free; it only reads the ucode file.
+    if (!options.firmware_dir.empty()) {
+      _bring_up = iwm::bring_up_from_file(iwm::regs::kDevice3165,
+                                          options.firmware_dir);
+      for (const auto &step : _bring_up.steps) _log("  " + step);
+      if (!_bring_up.ok()) {
+        error = "firmware bring-up failed: " + _bring_up.error;
+        _open = false;
+        return false;
+      }
+    }
     return true;
   }
 
@@ -121,4 +205,5 @@ private:
   TxStats _stats{};
   RxHandler _on_rx;
   TxStatusHandler _on_tx;
+  iwm::BringUpResult _bring_up;
 };
