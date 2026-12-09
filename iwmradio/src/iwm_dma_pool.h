@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,66 @@ struct RingLayout {
 namespace detail {
 inline size_t pages_for(size_t bytes) {
   return (bytes + kDmaPageBytes - 1) / kDmaPageBytes;
+}
+
+// Pure best-fit allocator over a sorted list of physical frame numbers (PFNs).
+// Mirrors iwxradio/src/dma_runs.h: each segment needs `align_pages` physically
+// adjacent frames, carved largest-first so an 8-page TX ring claims its run
+// before the single-page RX buffers. Keep this offline-testable: selftest feeds
+// it synthetic PFN lists (fragmented, contiguous, above-4 GiB) with no AWE.
+// `starts[i]` is the index into `pfns` where segment i begins; -1 = no fit.
+inline bool plan_segment_starts(const std::vector<uintptr_t> &pfns,
+                                const RingLayout &layout,
+                                std::vector<size_t> &starts,
+                                std::string &error) {
+  starts.assign(layout.segments.size(), SIZE_MAX);
+  // Largest alignment first, stable so equal segments keep declaration order.
+  std::vector<size_t> order(layout.segments.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return layout.segments[a].align_pages > layout.segments[b].align_pages;
+  });
+  std::vector<bool> taken(pfns.size(), false);
+  for (size_t idx : order) {
+    const DmaSegment &seg = layout.segments[idx];
+    // The leading `align_pages` frames must be physically adjacent; the rest
+    // may be scattered, but NO frame in the whole segment may overlap one
+    // already handed to a previous (larger-alignment) segment.
+    const size_t need = std::min<size_t>(std::max<size_t>(1, seg.align_pages), seg.pages);
+    size_t found = SIZE_MAX;
+    for (size_t i = 0; i + seg.pages <= pfns.size(); ++i) {
+      bool usable = true;
+      for (size_t k = 0; k < seg.pages; ++k) {
+        if (taken[i + k]) { usable = false; break; }           // no overlap
+        if ((uint64_t(pfns[i + k]) << 12) > 0xFFFFFFFFull) { usable = false; break; } // 32-bit bus
+        if (k < need && pfns[i + k] != pfns[i] + k) { usable = false; break; }      // contiguous head
+      }
+      if (usable) { found = i; break; }
+    }
+    if (found == SIZE_MAX) {
+      error = std::string("no ") + std::to_string(seg.align_pages) +
+              "-page contiguous run below 4 GiB for " + seg.name;
+      return false;
+    }
+    starts[idx] = found;
+    for (size_t k = 0; k < seg.pages; ++k) taken[found + k] = true;
+  }
+  return true;
+}
+
+// Count disjoint runs of `n` adjacent frames in a sorted PFN list.
+inline size_t count_runs(const std::vector<uintptr_t> &pfns, size_t n) {
+  if (!n || pfns.empty()) return 0;
+  size_t count = 0, run = 1;
+  for (size_t i = 1; i <= pfns.size(); ++i) {
+    if (i < pfns.size() && pfns[i] == pfns[i - 1] + 1) {
+      ++run;
+    } else {
+      count += run / n;
+      run = 1;
+    }
+  }
+  return count;
 }
 } // namespace detail
 
@@ -167,19 +228,35 @@ public:
   AweDmaPool(const AweDmaPool &) = delete;
   AweDmaPool &operator=(const AweDmaPool &) = delete;
 
-  // Locks `pages` ordinary 4 KiB pages and maps them into one user view.
-  // Needs SeLockMemoryPrivilege; on failure `error` explains why.
-  bool init(size_t pages, std::string &error);
+  // Locks up to `pages` ordinary 4 KiB pages and maps them into one user
+  // view, failing below `min_pages`. Needs SeLockMemoryPrivilege.
+  bool init(size_t pages, size_t min_pages, std::string &error);
+  // Locks `pages` MORE frames and merges them into a freshly sorted view.
+  // Only valid before map() (once segments are handed out frames may not move).
+  bool grow(size_t pages, std::string &error);
   // Largest run of physically-adjacent frames, in pages (diagnostic).
   size_t longest_run() const;
+  // How many disjoint runs of `n` adjacent frames exist.
+  size_t runs_of(size_t n) const;
+  // Whether the locked frames can satisfy every segment in `layout`, using the
+  // exact same best-fit allocator as map() (dry run, no mapping side effects).
+  bool fits(const RingLayout &layout, std::string &error) const;
   // Carve a mapped layout out of the locked pages (best fit, largest first).
   bool map(RingLayout &layout, std::string &error);
+  // Physical RAM Windows currently has free, in bytes (0 if unknown).
+  static uint64_t available_bytes();
   bool is_open() const { return _view != nullptr; }
   size_t pages_locked() const { return _pages.size(); }
 
 private:
+  // Rebuild the user view after init/grow: unmap, resize, re-sort, re-map.
+  bool remap_view(std::string &error);
+  void release_all();
+
   uint8_t *_view = nullptr;
   std::vector<uintptr_t> _pages; // physical frame numbers (PFN), sorted
+  size_t _mapped_pages = 0;      // count the live view was mapped with
+  bool _mapped = false;          // map() handed out segments; grow() now forbidden
 };
 
 } // namespace iwm::dma

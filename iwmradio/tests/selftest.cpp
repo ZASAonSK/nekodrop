@@ -251,6 +251,47 @@ int main() {
   auto ad0 = iwm::dma::plan_ring_layout_adaptive(0);
   check(ad0.chosen_tx_entries == 32, "adaptive: zero pages clamped to one");
 
+  // --- Segment planner (production grow path, exercised offline) ---
+  // plan_segment_starts is the exact allocator the AWE pool uses after grow().
+  // Feed it synthetic PFN lists: a fully contiguous low pool must place the
+  // 8-page TX ring, a 2-page-fragmented pool must reject it, and frames above
+  // 4 GiB must be unusable even when contiguous.
+  {
+    auto full = iwm::dma::plan_ring_layout();
+    std::vector<uintptr_t> contiguous(512);
+    for (size_t i = 0; i < contiguous.size(); ++i) contiguous[i] = 0x1000 + i;
+    std::vector<size_t> starts;
+    check(iwm::dma::detail::plan_segment_starts(contiguous, full, starts, error),
+          "seg planner: contiguous low pool fits default layout");
+    check(starts.size() == full.segments.size(),
+          "seg planner: one start per segment");
+
+    // Only 2-page runs: p,p+1 then a 2-page gap. An 8-page TX ring cannot fit.
+    std::vector<uintptr_t> fragmented(512);
+    for (size_t i = 0; i < fragmented.size(); ++i)
+      fragmented[i] = 0x1000 + (i / 2) * 4 + (i % 2);
+    check(!iwm::dma::detail::plan_segment_starts(fragmented, full, starts, error),
+          "seg planner: 2-page-fragmented pool rejects 8-page TX ring");
+    check(error.find("tx-ring") != std::string::npos,
+          "seg planner: failure names the TX ring segment");
+
+    // The adaptive 2-page layout derived from that run must now fit.
+    auto small = iwm::dma::plan_ring_layout_adaptive(2);
+    check(iwm::dma::detail::plan_segment_starts(fragmented, small.layout, starts, error),
+          "seg planner: adaptive 2-page ring fits the fragmented pool");
+
+    // All-contiguous but above 4 GiB: rejected (PFN >= 0x100000).
+    std::vector<uintptr_t> high(512);
+    for (size_t i = 0; i < high.size(); ++i) high[i] = 0x200000 + i;
+    check(!iwm::dma::detail::plan_segment_starts(high, full, starts, error),
+          "seg planner: above-4 GiB frames rejected");
+
+    check(iwm::dma::detail::count_runs(contiguous, 8) > 0,
+          "seg planner: count_runs sees 8-page runs");
+    check(iwm::dma::detail::count_runs(fragmented, 8) == 0,
+          "seg planner: count_runs sees no 8-page runs when fragmented");
+  }
+
   // --- Next phase: firmware upload plan ---
   // Re-parse: the corrupt-case checks above deliberately reset `image` to
   // empty on each rejected parse, so rebuild it from the known-good buffer.

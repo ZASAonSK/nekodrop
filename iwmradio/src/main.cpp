@@ -6,6 +6,7 @@
  * to drive a card. With --scaffold the pipe, launch grammar and service wiring
  * can be exercised on a build machine with no hardware.
  */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -113,25 +114,57 @@ int run_hw_probe() {
 
   // Try to map a host-DRAM window for the alive response. Without it we report
   // the CSR dump only; the card is still safe and untouched beyond reads.
+  // Mirror iwxradio's production DMA bring-up: lock a large batch, then grow in
+  // bounded rounds until every ring segment fits a contiguous sub-4 GiB run,
+  // always leaving Windows at least 1 GiB / 25% of free RAM.
+  const size_t kScanPages   = 262144; // 1 GiB per grow step (locked <1 s)
+  const size_t kMinPages     = 8192;   // 32 MiB initial minimum
+  const size_t kMinGrowPages = 16384;  // 64 MiB minimum useful grow step
+  const size_t kLastGrowPages = 1024;  // 4 MiB final partial step
+  const int    kGrowRounds   = 12;
+
   iwm::dma::RingLayout layout = iwm::dma::plan_ring_layout();
   iwm::dma::AweDmaPool pool;
-  const size_t need_pages = layout.total_pages();
-  if (!pool.init(need_pages, error)) {
+  if (!pool.init(kScanPages, kMinPages, error)) {
     log_line("hw-probe: DMA pool unavailable (" + error + ")");
     log_line("hw-probe: skipping SRAM alive handshake; CSR dump above is complete");
     return 0;
   }
-  log_line("hw-probe: locked " + std::to_string(pool.pages_locked()) +
-           " pages, longest contiguous run=" + std::to_string(pool.longest_run()));
-  if (!pool.map(layout, error)) {
-    // A user-mode AWE pool does not guarantee physically contiguous pages;
-    // a 7000-series TX ring wants 8 adjacent sub-4 GiB frames and a typical
-    // desktop cannot supply them. This is an environment limit, not a probe
-    // failure: the CSR dump above is complete and no hardware was touched.
-    // Treat it like an unavailable pool -- degrade gracefully, exit 0.
-    log_line("hw-probe: ring mapping unavailable (" + error + ")");
-    // radio-bringup.md: fall back to a smaller ring that fits the contiguous
-    // run the machine actually supplied, and log how many entries survive.
+  const auto report_dma = [&](const char *what) {
+    log_line(std::string("hw-probe: DMA ") + what + ": " +
+             std::to_string(pool.pages_locked()) + " pages, longest run " +
+             std::to_string(pool.longest_run()) + ", " +
+             std::to_string(pool.runs_of(8)) + " runs of 8+ (" +
+             (pool.fits(layout, error) ? "enough" : "not enough") + ")");
+  };
+  report_dma("locked");
+  bool took_last = false;
+  for (int round = 0; round < kGrowRounds && !pool.fits(layout, error); ++round) {
+    const uint64_t locked = uint64_t(pool.pages_locked()) * iwm::dma::kDmaPageBytes;
+    const uint64_t avail = iwm::dma::AweDmaPool::available_bytes();
+    const uint64_t pre_lock_free = locked + avail;
+    const uint64_t reserve_for_os = std::max<uint64_t>(1024ULL << 20, pre_lock_free / 4);
+    const uint64_t headroom = avail > reserve_for_os ? avail - reserve_for_os : 0;
+    const size_t step = static_cast<size_t>(
+        std::min<uint64_t>(kScanPages, headroom / iwm::dma::kDmaPageBytes));
+    if (step < kMinGrowPages) {
+      if (step >= kLastGrowPages && !took_last) {
+        took_last = true;
+        if (pool.grow(step, error)) { report_dma("grew (last small step)"); }
+        else log_line("hw-probe: DMA grow: " + error);
+      } else {
+        log_line("hw-probe: DMA: not locking more; Windows has " +
+                 std::to_string(avail >> 20) + " MiB free");
+      }
+      break;
+    }
+    if (!pool.grow(step, error)) { log_line("hw-probe: DMA grow: " + error); break; }
+    report_dma("grew");
+  }
+
+  // If the default 8-page TX ring still cannot fit after growing, fall back to
+  // a smaller ring sized to the longest run the machine actually supplied.
+  if (!pool.fits(layout, error)) {
     const size_t run = pool.longest_run();
     const auto adaptive = iwm::dma::plan_ring_layout_adaptive(run);
     log_line("hw-probe: adaptive TX ring: contiguous run=" +
@@ -139,9 +172,19 @@ int run_hw_probe() {
              std::to_string(adaptive.chosen_tx_entries) + "/" +
              std::to_string(adaptive.requested_tx_entries) + " TFD entries" +
              (adaptive.fell_back ? " (fell back)" : ""));
+    layout = adaptive.layout;
+    if (!pool.fits(layout, error)) {
+      log_line("hw-probe: ring mapping unavailable (" + error + ")");
+      log_line("hw-probe: CSR dump above is complete; skipping SRAM handshake");
+      return 0;
+    }
+  }
+
+  if (!pool.map(layout, error)) {
+    // Graceful degradation: CSR dump is complete, no hardware was touched
+    // beyond reads, and AWE pages are released by the pool destructor.
+    log_line("hw-probe: ring mapping unavailable (" + error + ")");
     log_line("hw-probe: skipping SRAM alive handshake; CSR dump above is complete");
-    log_line("hw-probe: note: user-mode AWE cannot promise contiguous physical "
-             "pages; a real TX ring needs kernel DMA or a scatter-gather layout");
     return 0;
   }
   log_line("hw-probe: ring layout:\n" + layout.describe());
