@@ -15,8 +15,16 @@ $build = "$repo\build\iwmradio"
 & $tools.CMake -S "$repo\iwmradio" -B $build -G Ninja "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
   "-DCMAKE_CXX_COMPILER=$compiler" -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-& $tools.CMake --build $build
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+$buildOut = Join-Path $build 'build-diag.txt'
+$prevEa = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $tools.CMake --build $build 2>&1 | Tee-Object -FilePath $buildOut
+$bExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEa
+if ($bExit -ne 0) {
+  Get-Content -LiteralPath $buildOut | ForEach-Object { Write-Host "::error::BUILD|$_" }
+  throw "build failed ($bExit)"
+}
 & "$build\iwm_selftest.exe"
 if ($LASTEXITCODE -ne 0) { throw 'iwm scaffold self-test failed' }
 
