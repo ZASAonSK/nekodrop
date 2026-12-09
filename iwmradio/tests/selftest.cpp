@@ -48,7 +48,9 @@ int main() {
   static_assert(radio::validate_capabilities(IwmDevice::kCapabilities), "iwm capabilities invalid");
 
   int failed = 0;
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered: a crash still shows progress
   auto check = [&](bool ok, const char *what) {
+    std::printf("check: %s\n", what);
     if (!ok) {
       std::fprintf(stderr, "FAIL: %s\n", what);
       ++failed;
