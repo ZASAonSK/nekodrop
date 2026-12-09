@@ -519,7 +519,7 @@ int main() {
     iwm::cmd::build_mac_context_cmd(macctx, addr);
     check(macctx[8] == 2 && macctx[24] == 0xFF && macctx[29] == 0xFF,
           "cmd: MAC_CONTEXT listener type + broadcast BSSID");
-    check(macctx[52] == 0x47 && macctx[53] == 0x10,
+    check(macctx[52] == 0x47 && macctx[53] == 0x18,
           "cmd: MAC_CONTEXT promiscuous filter flags");
     uint8_t bind[iwm::cmd::kBindingCmdBytes] = {};
     iwm::cmd::build_binding_cmd(bind);
