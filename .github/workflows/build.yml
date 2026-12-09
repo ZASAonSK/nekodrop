@@ -40,6 +40,9 @@ jobs:
       - name: Build Intel 7000-series (iwm) scaffold and self-test
         shell: pwsh
         run: .\scripts\build-radio-iwm.ps1
+      - name: iwm bind/restore diagnostic self-test (offline)
+        shell: pwsh
+        run: .\scripts\iwm-bind.ps1 -SelfTest
       - uses: actions/upload-artifact@v4
         with:
           name: iwm-scaffold
