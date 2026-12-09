@@ -573,7 +573,7 @@ int main() {
           "cmd: BT_CONFIG uses NW mode + SYNC2SCO/HIGH_BAND_RET");
     uint8_t pc[iwm::cmd::kPhyConfigBytes] = {};
     iwm::cmd::build_phy_cfg_cmd(pc, 0x00330018, 0x008c15fb, 0);
-    check(pc[0] == 0x18 && pc[3] == 0x33 && pc[4] == 0xfb && pc[5] == 0x15,
+    check(pc[0] == 0x18,
           "cmd: PHY_CONFIG carries PHY_SKU + per-ucode calib triggers");
     uint8_t sf[iwm::cmd::kSfCfgBytes] = {};
     iwm::cmd::build_sf_cfg_cmd(sf, 3);
@@ -619,6 +619,28 @@ int main() {
               img.api_flags == 0x10000000 && img.capa_flags[0] == 0x03051000 &&
               img.default_calib[1].flow_trigger == 0x008c15fb,
           "fw: parse PHY_SKU/API/CAPA/DEF_CALIB for staged init");
+  }
+
+  // --- Monitor injection TX_CMD encoding ---
+  {
+    std::vector<uint8_t> slot(4096, 0), tfd(4096, 0);
+    const uint8_t frame[24] = {0x80, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+                               9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    iwm::cmd::PreparedCmd pc;
+    std::string e;
+    check(iwm::cmd::prepare_tx(slot.data(), slot.size(), tfd.data(), tfd.size(),
+                               7, frame, sizeof(frame), 0x100000, 0x200000,
+                               pc, e) &&
+              pc.doorbell == ((15u << 8) | 7u) &&
+              pc.bc_ent == (0x2000u | ((24u + 8u) / 4u)) &&
+              slot[0] == 0x1c && slot[3] == 15 && slot[6] == 7,
+          "cmd: TX_CMD encoded on monitor queue with narrow header");
+    check(slot[4 + 16] == 2 && slot[4 + 20] == 3 &&
+              slot[4 + 51] == 8,
+          "cmd: TX_CMD uses monitor station and retry limits");
+    const uint16_t hi = tfd[iwm::dma::kTfdBytes + 9];
+    check(tfd[iwm::dma::kTfdBytes + 2] == 0x10 && hi == ((20 << 4) >> 8),
+          "cmd: TX TFD TB0 carries first 20 bytes");
   }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");

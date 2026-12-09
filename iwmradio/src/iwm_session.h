@@ -96,10 +96,10 @@ class IwmRadioSession {
     if (!_pool.init(kScanPages, 1, error)) {
       L("session: AWE pool failed: " + error); return false;
     }
-    // Need two physically-contiguous runs: sched(5 pages) and cmd-ring(8)
-    // are indexed by hardware base+offset. fw-scratch is now only 1 page
-    // (each firmware chunk is <=4095 B and always reuses the base address).
-    for (int round = 0; round < 12 && _pool.runs_of(8) < 2; ++round) {
+    // Need three physically-contiguous runs: sched(5 pages), cmd-ring(8)
+    // and tx-ring(8) are indexed by hardware base+offset. fw-scratch is now
+    // only 1 page (each firmware chunk is <=4095 B and reuses its base).
+    for (int round = 0; round < 12 && _pool.runs_of(8) < 3; ++round) {
       const uint64_t locked = uint64_t(_pool.pages_locked()) * kDmaPageBytes;
       const uint64_t avail = AweDmaPool::available_bytes();
       const uint64_t reserve = std::max<uint64_t>(1024ULL << 20, (locked + avail) / 4);
@@ -336,6 +336,39 @@ class IwmRadioSession {
   uint8_t channel() const { return _channel; }
   bool open() const { return _open; }
 
+  // Inject one raw 802.11 frame (no radiotap, no FCS) through monitor queue 15.
+  bool inject(const uint8_t *frame, size_t len) {
+    if (!_open || !_cmd || !frame || !len) return false;
+    const DmaSegment *ring_seg = seg("tx-ring");
+    const DmaSegment *slot_seg = seg("tx-slots");
+    const DmaSegment *scratch_seg = seg("tx-scratch");
+    if (!ring_seg || !slot_seg || !scratch_seg ||
+        !ring_seg->mapped() || !slot_seg->mapped() || !scratch_seg->mapped())
+      return false;
+    const uint8_t idx = static_cast<uint8_t>(_tx_cur);
+    uint8_t *slot_va = slot_seg->va + size_t(idx) * kDmaPageBytes;
+    const uint64_t slot_pa = idx < slot_seg->phys_pages.size()
+                                 ? slot_seg->phys_pages[idx]
+                                 : slot_seg->pa + size_t(idx) * kDmaPageBytes;
+    const uint64_t scratch_pa = idx < scratch_seg->phys_pages.size()
+                                    ? scratch_seg->phys_pages[idx]
+                                    : scratch_seg->pa + size_t(idx) * kDmaPageBytes;
+    cmd::PreparedCmd pc;
+    std::string error;
+    if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
+                         idx, frame, len, slot_pa, scratch_pa, pc, error)) {
+      L("tx: prepare failed: " + error); return false;
+    }
+    _cmd->update_sched(cmd::kTxQueue, idx, pc.bc_ent);
+    if (!fwload::nic_lock(_access)) { L("tx: nic_lock failed"); return false; }
+    _access.write32(regs::FH_MEM_CBBC_QUEUE(cmd::kTxQueue),
+                    static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
+    _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
+    fwload::nic_unlock(_access);
+    _tx_cur = (_tx_cur + 1) % cmd::kCmdQueueEntries;
+    return true;
+  }
+
   // Diagnostic summary of the RX ring: status word + per-code packet counts.
   std::string rx_stats() const {
     if (!_rx.status || !_rx.buffers) return "rx: no ring";
@@ -435,6 +468,15 @@ class IwmRadioSession {
                                 ring_pages, ring_pages});
     _layout.segments.push_back({"cmd-slots", cmd::kCmdQueueEntries * kDmaPageBytes,
                                 cmd::kCmdQueueEntries, 1});
+    // Monitor injection queue 15: TFD ring (contiguous), one command page per
+    // in-flight frame, and a per-slot firmware scratch page.
+    _layout.segments.push_back({"tx-ring", cmd::kCmdQueueEntries * kTfdBytes,
+                                dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes),
+                                dma::detail::pages_for(cmd::kCmdQueueEntries * kTfdBytes)});
+    _layout.segments.push_back({"tx-slots", cmd::kCmdQueueEntries * kDmaPageBytes,
+                                cmd::kCmdQueueEntries, 1});
+    _layout.segments.push_back({"tx-scratch", cmd::kCmdQueueEntries * kDmaPageBytes,
+                                cmd::kCmdQueueEntries, 1});
   }
 
   const DmaSegment *seg(const char *name) const {
@@ -472,6 +514,7 @@ class IwmRadioSession {
   std::unique_ptr<cmd::CommandChannel> _cmd;
   std::unordered_set<uint64_t> _seen;
   size_t _rb_cur = 0; // next RX buffer to process (uCode write cursor chase)
+  size_t _tx_cur = 0; // next monitor injection slot
   uint8_t _channel = 0;
   bool _open = false;
 };

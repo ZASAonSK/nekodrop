@@ -96,6 +96,7 @@ struct PreparedCmd {
   uint32_t doorbell = 0;   // value to write to HBUS_TARG_WRPTR
   size_t tfd_index = 0;    // index in the command queue TFD ring
   size_t total_bytes = 0;  // header + payload
+  uint16_t bc_ent = 2;     // SCD byte-count entry for this slot
 };
 
 // Build one command into `cmd_va` (a 4 KiB-aligned DMA buffer) and the TFD at
@@ -134,6 +135,71 @@ inline bool prepare_command(uint8_t *cmd_va, size_t cmd_cap,
   out.tfd_index = tfd_index;
   out.total_bytes = total;
   out.doorbell = static_cast<uint32_t>((kCmdQueue << 8) | (tfd_index & 0xFF));
+  return true;
+}
+
+// ---- 802.11 injection (IWM_TX_CMD 0x1c, gen2) ----------------------------
+// struct iwm_tx_cmd is 56 bytes; itlwm splits the command across TB0 (first
+// 20 bytes = narrow header + 16 bytes of tx_cmd) and TB1 (the rest plus the
+// 802.11 header/frame). We use the same split but put the whole frame in TB1
+// (4-byte padded), which is valid for a non-aggregated monitor inject queue.
+constexpr size_t kTxCmdBytes = 56;
+constexpr size_t kTxTb0Bytes = 20;
+constexpr uint8_t kTxQueue = 15;      // IWM_AUX_QUEUE (non-DQA)
+constexpr uint8_t kMonitorStaId = 2;  // IWM_MONITOR_STA_ID
+constexpr uint32_t kTxFlagStaRate = 1u << 4;
+constexpr uint32_t kTxFlagSeqCtl = 1u << 13;
+
+inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
+                       uint8_t *tfd_va, size_t tfd_cap,
+                       uint8_t slot_index, const uint8_t *frame, size_t len,
+                       uint64_t slot_pa, uint64_t scratch_pa,
+                       PreparedCmd &out, std::string &error) {
+  if (!frame || len == 0 || len > kMaxPayload) { error = "invalid TX frame"; return false; }
+  const size_t total = kCmdHeaderBytes + kTxCmdBytes + len;
+  if (!slot_va || slot_cap < total + 4) { error = "TX slot too small"; return false; }
+  if (!tfd_va || (size_t(slot_index) + 1) * dma::kTfdBytes > tfd_cap) {
+    error = "TX TFD ring too small"; return false;
+  }
+  std::memset(slot_va, 0, slot_cap);
+  CmdHeader h{0x1c, 0, slot_index, kTxQueue};
+  encode_header(h, slot_va);
+  uint8_t *tx = slot_va + kCmdHeaderBytes;
+  auto w16 = [&](size_t off, uint16_t v) {
+    tx[off] = static_cast<uint8_t>(v);
+    tx[off + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  auto w32 = [&](size_t off, uint32_t v) {
+    for (int b = 0; b < 4; ++b) tx[off + b] = static_cast<uint8_t>(v >> (8 * b));
+  };
+  w16(0, static_cast<uint16_t>(len));
+  w32(4, kTxFlagStaRate | kTxFlagSeqCtl); // firmware rate table + seq control
+  w32(12, 0);                            // rate_n_flags: 0 with STA_RATE
+  tx[16] = kMonitorStaId;
+  tx[17] = 0;                            // sec_ctl: no encryption
+  w32(40, 0xFFFFFFFFu);                 // life_time infinite
+  w32(44, static_cast<uint32_t>(scratch_pa & 0xFFFFFFFFu));
+  tx[48] = static_cast<uint8_t>(scratch_pa >> 32);
+  tx[49] = 3;                            // rts_retry_limit
+  tx[50] = 3;                            // data_retry_limit
+  tx[51] = 8;                            // tid_tspec = IWM_MAX_TID_COUNT
+  std::memcpy(tx + kTxCmdBytes, frame, len);
+
+  const size_t tb1_len = ((total - kTxTb0Bytes) + 3u) & ~size_t(3u);
+  dma::Tfd tfd;
+  tfd.num_tbs = 2;
+  tfd.tbs.push_back({static_cast<uint32_t>(slot_pa & 0xFFFFFFFFu),
+                     dma::TfdTb::encode_hi_len(0, kTxTb0Bytes)});
+  tfd.tbs.push_back({static_cast<uint32_t>((slot_pa + kTxTb0Bytes) & 0xFFFFFFFFu),
+                     dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(tb1_len))});
+  tfd.encode(tfd_va + slot_index * dma::kTfdBytes, dma::kTfdBytes);
+
+  out.slot_index = slot_index;
+  out.tfd_index = slot_index;
+  out.total_bytes = total;
+  out.doorbell = static_cast<uint32_t>((kTxQueue << 8) | (slot_index & 0xFF));
+  // iwm_update_sched: len + CRC(4) + delimiter(4), rounded to dwords.
+  out.bc_ent = static_cast<uint16_t>(((len + 8 + 3) / 4) | (kMonitorStaId << 12));
   return true;
 }
 
@@ -499,10 +565,13 @@ class CommandChannel {
   // bc_ent = howmany(0 + CRC(4) + delim(4), 4) = 2, sta_id = 0. Passing the
   // command length here (e.g. 16 instead of 2) makes the SCD read past the
   // buffer and the uCode silently ignores the doorbell.
-  void update_sched(unsigned cur) {
-    if (!_sched.va || _sched.size < (kCmdQueue + 1) * kBcTableStride) return;
-    const uint16_t bc_ent = 2; // howmany(4 + 4, 4) | (sta_id 0 << 12)
-    uint8_t *tbl = _sched.va + kCmdQueue * kBcTableStride;
+  void update_sched(unsigned cur) { update_sched(kCmdQueue, cur, 2); }
+
+  // Generic SCD byte-count table write; qid 9 commands use bc_ent=2, data
+  // queues use howmany(len + CRC + delimiter, 4) | (sta_id << 12).
+  void update_sched(unsigned qid, unsigned cur, uint16_t bc_ent) {
+    if (!_sched.va || _sched.size < (qid + 1) * kBcTableStride) return;
+    uint8_t *tbl = _sched.va + qid * kBcTableStride;
     for (unsigned dup = 0; dup < 2; ++dup) {
       const size_t slot = dup ? kTfdQueueSizeMax + (cur % kTfdQueueBcDup)
                               : (cur % kTfdQueueSizeMax);

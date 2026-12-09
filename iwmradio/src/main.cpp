@@ -700,8 +700,15 @@ int main(int argc, char **argv) {
           const uint16_t rt = static_cast<uint16_t>(payload[2] | (payload[3] << 8));
           if (rt <= payload.size()) at = rt;
         }
-        TxRate rate{};
-        dev.transmit(payload.data() + at, payload.size() - at, rate);
+        const uint8_t *frame = payload.data() + at;
+        const size_t frame_len = payload.size() - at;
+        if (session) {
+          if (!session->inject(frame, frame_len))
+            log_line("tx: iwm injection failed");
+        } else {
+          TxRate rate{};
+          dev.transmit(frame, frame_len, rate);
+        }
         break;
       }
       case RADIO_LINK_SET_CHANNEL:
