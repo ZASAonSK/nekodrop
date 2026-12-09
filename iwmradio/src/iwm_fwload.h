@@ -365,6 +365,13 @@ inline bool upload_section(HwAccess &hw, const uint8_t *data, size_t len,
   return true;
 }
 
+// Linux iwl-fw-file.h: section offsets that mark a boundary, never SRAM.
+constexpr uint32_t kCpu1Cpu2SeparatorSection = 0xFFFFCCCCu;
+constexpr uint32_t kPagingSeparatorSection = 0xAAAABBBBu;
+inline bool is_separator_section(uint32_t devoff) {
+  return devoff == kCpu1Cpu2SeparatorSection || devoff == kPagingSeparatorSection;
+}
+
 // Upload exactly one ucode image (INIT or REGULAR). Both images share the same
 // destination addresses in this firmware container, but the card may only run
 // one at a time; itlwm starts hardware once per image.
@@ -372,6 +379,7 @@ inline bool upload_ucode(HwAccess &hw, const FwImage &image, UcodeType type,
                          const dma::DmaBuf &scratch, BringUpLog &log,
                          std::string &error) {
   size_t uploaded = 0;
+  bool past_separator = false;
   for (const auto &t : image.tlvs) {
     const bool sec_rt = t.type == static_cast<uint32_t>(UcodeTlv::SecRt);
     const bool sec_init = t.type == static_cast<uint32_t>(UcodeTlv::SecInit);
@@ -383,6 +391,25 @@ inline bool upload_ucode(HwAccess &hw, const FwImage &image, UcodeType type,
     std::memcpy(&dst, t.payload, 4);
     const uint8_t *body = reinterpret_cast<const uint8_t *>(t.payload) + 4;
     const size_t body_len = t.length - 4;
+    // Marker sections are not code: Linux iwl_pcie_load_cpu_sections() stops
+    // at CPU1_CPU2_SEPARATOR_SECTION / PAGING_SEPARATOR_SECTION. The AC 3168
+    // image (iwm-3168-29) ends its INIT and RT images with a 32-byte
+    // 0xFFFFCCCC marker; DMA-ing it to the card made the INIT ucode answer
+    // ALIVE with status 0xDEAD. A single-CPU 7000-series part runs only the
+    // CPU1 sections, so everything after the marker is skipped too.
+    if (is_separator_section(dst)) {
+      if (!past_separator)
+        log.add(std::string("fw: ") + (sec_rt ? "SEC_RT" : "SEC_INIT") +
+                " separator 0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X", dst); return std::string(b); }() +
+                " skipped (CPU1 sections end here)");
+      past_separator = true;
+      continue;
+    }
+    if (past_separator) {
+      log.add(std::string("fw: ") + (sec_rt ? "SEC_RT" : "SEC_INIT") +
+              " section after separator skipped (CPU2, single-CPU part)");
+      continue;
+    }
     log.add(std::string("fw: ") + (sec_rt ? "SEC_RT" : "SEC_INIT") +
             " devoff=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%06X", dst); return std::string(b); }() +
             " bytes=" + std::to_string(body_len));

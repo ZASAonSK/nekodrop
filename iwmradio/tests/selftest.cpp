@@ -103,6 +103,12 @@ int main() {
   check(iwm::firmware_name_for_device(0x24FB) != nullptr &&
             std::string(iwm::firmware_name_for_device(0x24FB)) == "iwm-3168-29",
         "24FB loads iwm-3168-29");
+  // Separator sections (iwm-3168-29 ends INIT/RT with 0xFFFFCCCC) are never uploaded.
+  check(iwm::fwload::is_separator_section(0xFFFFCCCCu) &&
+            iwm::fwload::is_separator_section(0xAAAABBBBu) &&
+            !iwm::fwload::is_separator_section(0x00800000u) &&
+            !iwm::fwload::is_separator_section(0x00000000u),
+        "CPU1/CPU2 and paging separators detected");
   check(iwm::firmware_name_for_device(0x9999) == nullptr,
         "unknown device has no firmware name");
   check(iwm::regs::supported_device(iwm::regs::kDevice3165) &&
