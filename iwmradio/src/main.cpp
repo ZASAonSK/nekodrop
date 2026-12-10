@@ -648,9 +648,26 @@ int main(int argc, char **argv) {
       ready = true;
       log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
       log_line("ready on channel " + std::to_string(opt.channel) + ", waiting for a client");
-      uint64_t total_rx = 0;
+      uint64_t total_rx = 0, total_tx = 0, tx_fail = 0;
       auto last_stat = std::chrono::steady_clock::now();
+      std::vector<uint8_t> shm_tx;
       while (!stopping()) {
+        // awdld sends TX through the shared-memory ring once HELLO advertised
+        // it (shm_cap_flag), not as RADIO_LINK_TX pipe messages: drain it
+        // here, on the thread that owns the session.
+        for (int k = 0; k < 64 && pipe.pop_shm_tx(shm_tx); ++k) {
+          size_t at = 0;
+          if (shm_tx.size() >= 4) {
+            const uint16_t rt = static_cast<uint16_t>(shm_tx[2] | (shm_tx[3] << 8));
+            if (rt <= shm_tx.size()) at = rt;
+          }
+          if (at < shm_tx.size() && session->inject(shm_tx.data() + at, shm_tx.size() - at)) {
+            if (++total_tx <= 3 || total_tx % 500 == 0)
+              log_line("tx: injected " + std::to_string(total_tx) + " frame(s)");
+          } else if (++tx_fail <= 3 || tx_fail % 500 == 0) {
+            log_line("tx: iwm injection failed (" + std::to_string(tx_fail) + ")");
+          }
+        }
         int n = session->poll(enqueue_rx);
         if (n) {
           total_rx += n;
@@ -662,7 +679,7 @@ int main(int argc, char **argv) {
           log_line(session->rx_stats());
           last_stat = now;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       session->stop();
       g_device_done = true;

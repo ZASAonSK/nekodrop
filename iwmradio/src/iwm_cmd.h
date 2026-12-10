@@ -163,13 +163,33 @@ inline uint32_t inject_rate_n_flags() {
 }
 constexpr uint32_t kTxFlagSeqCtl = 1u << 13;
 
+inline bool type_needs_pad(size_t hdrlen) { return (hdrlen & 3) != 0 && hdrlen > 10; }
+
 inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
                        uint8_t *tfd_va, size_t tfd_cap,
                        uint8_t slot_index, const uint8_t *frame, size_t len,
                        uint64_t slot_pa, uint64_t scratch_pa,
                        PreparedCmd &out, std::string &error) {
   if (!frame || len == 0 || len > kMaxPayload) { error = "invalid TX frame"; return false; }
-  const size_t total = kCmdHeaderBytes + kTxCmdBytes + len;
+  // iwm_tx: the 802.11 header must end on a 4-byte boundary in the command
+  // buffer; a 26-byte QoS data header gets 2 bytes of padding (MH_PAD).
+  size_t hdrlen = len;
+  if (len >= 2) {
+    const uint8_t fc0 = frame[0], fc1 = frame[1];
+    const uint8_t type = fc0 & 0x0C;
+    if (type == 0x08) {                       // data
+      hdrlen = ((fc1 & 0x03) == 0x03) ? 30 : 24;
+      if (fc0 & 0x80) hdrlen += 2;            // QoS
+      if ((fc0 & 0x80) && (fc1 & 0x80)) hdrlen += 4; // +HTC
+    } else if (type == 0x00) {
+      hdrlen = 24;                            // management
+    } else {
+      hdrlen = 10;                            // control: no padding needed
+    }
+    if (hdrlen > len) hdrlen = len;
+  }
+  const size_t pad = (type_needs_pad(hdrlen) && hdrlen < len) ? 4 - (hdrlen & 3) : 0;
+  const size_t total = kCmdHeaderBytes + kTxCmdBytes + len + pad;
   if (!slot_va || slot_cap < total + 4) { error = "TX slot too small"; return false; }
   if (!tfd_va || (size_t(slot_index) + 1) * dma::kTfdBytes > tfd_cap) {
     error = "TX TFD ring too small"; return false;
@@ -186,7 +206,13 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
     for (int b = 0; b < 4; ++b) tx[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
   w16(0, static_cast<uint16_t>(len));
-  w32(4, kTxFlagSeqCtl);                 // explicit rate, firmware sequence numbers
+  // As iwm_tx: BT_DIS always, ACK for unicast receivers, SEQ_CTL so the
+  // firmware numbers the frames, MH_PAD + OFFLD_PAD when padded.
+  uint32_t flags = kTxFlagSeqCtl | (1u << 12) /* BT_DIS */;
+  if (len >= 10 && !(frame[4] & 0x01) && (frame[0] & 0x0C) != 0x04)
+    flags |= 1u << 3;                     // ACK
+  if (pad) { flags |= 1u << 20; w16(2, 1u << 13); }
+  w32(4, flags);                          // explicit rate (below)
   w32(12, inject_rate_n_flags());        // rate_n_flags: OFDM 6M, one antenna
   tx[16] = kMonitorStaId;
   tx[17] = 0;                            // sec_ctl: no encryption
@@ -196,21 +222,30 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   tx[49] = 3;                            // rts_retry_limit
   tx[50] = 3;                            // data_retry_limit
   tx[51] = 8;                            // tid_tspec = IWM_MAX_TID_COUNT
-  std::memcpy(tx + kTxCmdBytes, frame, len);
+  std::memcpy(tx + kTxCmdBytes, frame, hdrlen);
+  std::memcpy(tx + kTxCmdBytes + hdrlen + pad, frame + hdrlen, len - hdrlen);
 
-  const size_t tb1_len = ((total - kTxTb0Bytes) + 3u) & ~size_t(3u);
+  // iwm_tx: TB0 = first 20 bytes, TB1 = rest of the command + 802.11 header
+  // + pad, TB2 = the frame body (exact length).
+  const size_t head = kCmdHeaderBytes + kTxCmdBytes + hdrlen + pad;
+  const size_t body = len - hdrlen;
   dma::Tfd tfd;
-  tfd.num_tbs = 2;
+  tfd.num_tbs = body ? 3 : 2;
   tfd.tbs.push_back({static_cast<uint32_t>(slot_pa & 0xFFFFFFFFu),
                      dma::TfdTb::encode_hi_len(0, kTxTb0Bytes)});
   tfd.tbs.push_back({static_cast<uint32_t>((slot_pa + kTxTb0Bytes) & 0xFFFFFFFFu),
-                     dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(tb1_len))});
+                     dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(head - kTxTb0Bytes))});
+  if (body)
+    tfd.tbs.push_back({static_cast<uint32_t>((slot_pa + head) & 0xFFFFFFFFu),
+                       dma::TfdTb::encode_hi_len(0, static_cast<uint16_t>(body))});
   tfd.encode(tfd_va + slot_index * dma::kTfdBytes, dma::kTfdBytes);
 
   out.slot_index = slot_index;
   out.tfd_index = slot_index;
   out.total_bytes = total;
-  out.doorbell = static_cast<uint32_t>((regs::g_tx_queue << 8) | (slot_index & 0xFF));
+  // iwm_tx kicks with the index past the new TFD (ring->cur after ++), as
+  // the command channel does; writing slot_index left this frame unqueued.
+  out.doorbell = static_cast<uint32_t>((regs::g_tx_queue << 8) | ((slot_index + 1u) & 0xFF));
   // iwm_update_sched: len + CRC(4) + delimiter(4), rounded to dwords.
   out.bc_ent = static_cast<uint16_t>(((len + 8 + 3) / 4) | (kMonitorStaId << 12));
   return true;

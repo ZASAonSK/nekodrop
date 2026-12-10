@@ -653,7 +653,7 @@ int main() {
     check(iwm::cmd::prepare_tx(slot.data(), slot.size(), tfd.data(), tfd.size(),
                                7, frame, sizeof(frame), 0x100000, 0x200000,
                                pc, e) &&
-              pc.doorbell == ((15u << 8) | 7u) &&
+              pc.doorbell == ((15u << 8) | 8u) &&
               pc.bc_ent == (0x2000u | ((24u + 8u) / 4u)) &&
               slot[0] == 0x1c && slot[3] == 15 && slot[2] == 7,
           "cmd: TX_CMD encoded on monitor queue with narrow header");
