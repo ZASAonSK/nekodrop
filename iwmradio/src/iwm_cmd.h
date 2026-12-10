@@ -181,7 +181,8 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
                        uint8_t slot_index, const uint8_t *frame, size_t len,
                        uint64_t slot_pa, uint64_t scratch_pa,
                        PreparedCmd &out, std::string &error,
-                       uint32_t rate_n_flags = 0, uint8_t data_retries = 3) {
+                       uint32_t rate_n_flags = 0, uint8_t data_retries = 3,
+                       bool want_ack = true) {
   if (!frame || len == 0 || len > kMaxPayload) { error = "invalid TX frame"; return false; }
   // iwm_tx: the 802.11 header must end on a 4-byte boundary in the command
   // buffer; a 26-byte QoS data header gets 2 bytes of padding (MH_PAD).
@@ -229,7 +230,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   else if (ftype == 0x08) tid = 0;
   uint32_t flags = (1u << 12) /* BT_DIS */;
   if (!qos_data) flags |= kTxFlagSeqCtl;
-  if (len >= 10 && !(frame[4] & 0x01) && (frame[0] & 0x0C) != 0x04)
+  if (want_ack && len >= 10 && !(frame[4] & 0x01) && (frame[0] & 0x0C) != 0x04)
     flags |= 1u << 3;                     // ACK
   if (pad) { flags |= 1u << 20; w16(2, 1u << 13); }
   w32(4, flags);                          // explicit rate (below)

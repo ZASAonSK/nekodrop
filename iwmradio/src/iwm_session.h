@@ -607,9 +607,14 @@ class IwmRadioSession {
   // Inject one raw 802.11 frame (no radiotap, no FCS) through monitor queue 15.
   // Unicast data rate (rate_n_flags without antenna; 0 = OFDM 6M) and how
   // many times a frame is sent in all (1 = no software resend).
-  void set_data_rate(uint32_t rate, unsigned sends) {
+  // ack = false: the AC 3168 ucode never matched the iPhone's ACKs (every
+  // unicast frame ended 0x83 although the peer got it), so retries only
+  // burned airtime. Without ACK each frame is sent `sends` times, back to
+  // back; the receiver drops the duplicates (same sequence, retry bit).
+  void set_data_rate(uint32_t rate, unsigned sends, bool ack) {
     _data_rate = rate;
     _max_sends = sends ? sends : 1;
+    _data_ack = ack;
   }
 
   // Queue a frame for TX (any thread); pump_tx() sends it.
@@ -657,7 +662,16 @@ class IwmRadioSession {
       const auto &f = p.bytes;
       if (f.size() >= 24 && (f[0] & 0x0C) == 0x08 && !(f[4] & 0x01)) {
         ++p.tries;
-        _tx_copy[idx] = std::move(p);
+        if (!_data_ack) {
+          if (p.tries < _max_sends) {
+            p.bytes[1] |= 0x08; // retry: the peer drops the duplicate
+            ++_tx_resent;
+            std::lock_guard<std::mutex> g(_txq_mutex);
+            _txq.push_front(std::move(p));
+          }
+        } else {
+          _tx_copy[idx] = std::move(p);
+        }
       }
     }
     return sent;
@@ -698,7 +712,7 @@ class IwmRadioSession {
     _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
                          idx, frame, len, slot_pa, scratch_pa, pc, error,
-                         rate, 3)) {
+                         rate, 3, !(ucast_data && !_data_ack))) {
       L("tx: prepare failed: " + error); return false;
     }
     _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
@@ -776,9 +790,9 @@ class IwmRadioSession {
     std::string s = std::string("rx-status ") + b;
     {
       char t[192];
-      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate=0x%X sends=%u",
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate=0x%X sends=%u ack=%d",
                     _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _tx_resent, _tx_gave_up,
-                    _tx_resp_lost, _data_rate, _max_sends);
+                    _tx_resp_lost, _data_rate, _max_sends, _data_ack ? 1 : 0);
       s += t;
     }
     unsigned counts[256] = {};
@@ -1131,6 +1145,7 @@ class IwmRadioSession {
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
   unsigned _max_sends = awdl::kResendMaxAttempts;
   uint32_t _data_rate = 0;
+  bool _data_ack = true;
   std::mutex _txq_mutex;
   std::deque<PendingTx> _txq;
   PendingTx _tx_copy[256];

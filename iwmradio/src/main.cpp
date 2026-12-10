@@ -723,12 +723,13 @@ int main(int argc, char **argv) {
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_stat).count() >= 2) {
           log_line(session->rx_stats());
           session->check_fw_error();
-          // Test knob: C:/ProgramData/nekodrop/iwm-rate.txt = "<rate> <sends>",
+          // Test knob: C:/ProgramData/nekodrop/iwm-rate.txt = "<rate> <sends> [ack]",
           // rate 6|9|12|18|24|36|48|54 (OFDM Mb/s) or mcs0..mcs7 (HT20).
           static std::string rate_said;
           if (FILE *rf = std::fopen("C:/ProgramData/nekodrop/iwm-rate.txt", "r")) {
-            char rb[32] = {}, sb[16] = {};
-            const int got = std::fscanf(rf, "%31s %15s", rb, sb);
+            char rb[32] = {}, sb[16] = {}, ab[8] = {};
+            const int got = std::fscanf(rf, "%31s %15s %7s", rb, sb, ab);
+            const bool ack = got < 3 || ab[0] != '0';
             std::fclose(rf);
             const std::string r = got >= 1 ? rb : "6";
             const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 120u;
@@ -741,11 +742,12 @@ int main(int argc, char **argv) {
               v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
               known = true;
             }
-            const std::string said = r + " " + std::to_string(sends);
+            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack");
             if (known && said != rate_said) {
               rate_said = said;
-              session->set_data_rate(v, sends);
-              log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)");
+              session->set_data_rate(v, sends, ack);
+              log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)" +
+                       (ack ? "" : ", no ACK"));
             }
           }
           last_stat = now;
