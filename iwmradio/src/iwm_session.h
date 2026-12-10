@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +73,8 @@ class IwmRadioSession {
 
   IwmRadioSession(const IwmRadioSession &) = delete;
   IwmRadioSession &operator=(const IwmRadioSession &) = delete;
+
+  void set_country(const std::string &cc) { _country = cc; }
 
   bool open(const std::string &firmware_dir, uint8_t channel, unsigned width,
             const uint8_t address[6], std::string &error) {
@@ -380,7 +383,7 @@ class IwmRadioSession {
     // PHY contexts (3 on 7000-series), listener MAC, binding, monitor station.
     for (uint8_t id = 0; id < 3; ++id) {
       uint8_t phy[cmd::kPhyContextBytes] = {};
-      cmd::build_phy_context_cmd(phy, channel, _valid_tx, _valid_rx, id);
+      cmd::build_phy_context_cmd(phy, channel, _valid_tx, _valid_rx, id, width);
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
                         "PHY_CONTEXT", error, _dqa)) return false;
     }
@@ -412,8 +415,14 @@ class IwmRadioSession {
       const bool get_current = (_image.api_flags & (1u << 9)) ||   // API_WIFI_MCC_UPDATE
                                (_image.capa_flags[0] & (1u << 29)); // CAPA_LAR_MULTI_MCC
       uint8_t mcc[28] = {};
-      mcc[0] = 'Z';
-      mcc[1] = 'Z';
+      // le16 mcc = alpha2[0] << 8 | alpha2[1]; the service passes the
+      // learned country (--country), else the world domain.
+      const bool have_cc = _country.size() == 2 &&
+                           std::isupper(static_cast<unsigned char>(_country[0])) &&
+                           std::isupper(static_cast<unsigned char>(_country[1]));
+      mcc[0] = have_cc ? static_cast<uint8_t>(_country[1]) : 'Z';
+      mcc[1] = have_cc ? static_cast<uint8_t>(_country[0]) : 'Z';
+      if (have_cc) L("MCC country " + _country);
       mcc[2] = get_current ? 0x10 /* MCC_SOURCE_GET_CURRENT */ : 0x00 /* OLD_FW */;
       if (!send_checked(0xC8, mcc, v3 ? 28 : 4,
                         v3 ? "MCC_UPDATE ZZ (v2)" : "MCC_UPDATE ZZ (v1)", error)) return false;
@@ -1006,6 +1015,7 @@ class IwmRadioSession {
   size_t _rb_cur = 0; // next RX buffer to process (uCode write cursor chase)
   size_t _tx_cur = 0; // next monitor injection slot
   size_t _tx_count = 0;
+  std::string _country;
   bool _fw_error_logged = false;
   uint8_t _channel = 0;
   bool _open = false;

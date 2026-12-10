@@ -376,7 +376,7 @@ inline size_t count_rx_packets(const dma::DmaSegment &buffers, size_t rb_count) 
 constexpr size_t kPhyContextBytes = 36;
 inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel,
                                   uint8_t tx_ant = 0x3, uint8_t rx_ant = 0x3,
-                                  uint8_t id = 0) {
+                                  uint8_t id = 0, unsigned width = 20) {
   std::memset(out, 0, kPhyContextBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
@@ -387,8 +387,21 @@ inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel
   w32(12, 0);  // tx_param_color
   out[16] = channel <= 14 ? 1 : 0; // band: 1 = 2.4 GHz, 0 = 5 GHz
   out[17] = channel;
-  out[18] = 0; // width = 20 MHz
-  out[19] = 0; // ctrl_pos = 1_BELOW
+  // width: IWM_PHY_VHT_CHANNEL_MODE20/40/80 = 0/1/2. ctrl_pos says where
+  // the control channel sits in the 80 MHz block: 1_BELOW 0, 2_BELOW 1,
+  // 1_ABOVE 4, 2_ABOVE 5 (iwm_phy_ctxt_cmd_data / iwl_mvm_get_ctrl_pos).
+  out[18] = 0;
+  out[19] = 0;
+  if (channel > 14 && width >= 80) {
+    static const uint8_t centers[] = {42, 58, 106, 122, 138, 155};
+    for (uint8_t centre : centers) {
+      const int off = int(channel) - int(centre);
+      if (off < -6 || off > 6) continue;
+      out[18] = 2;
+      out[19] = off == -6 ? 1 : off == -2 ? 0 : off == 2 ? 4 : 5;
+      break;
+    }
+  }
   w32(20, tx_ant);                              // txchain_info
   w32(24, (rx_ant << 1) | (1u << 10) | (1u << 12)); // rxchain_info: valid<<1, cnt<<10, mimo_cnt<<12
   w32(28, 0);  // acquisition_data

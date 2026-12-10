@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "awdl_policy.h"
 #include "iwm_device.h"
 #include "iwm_cmd.h"
 #include "iwm_dma_pool.h"
@@ -575,8 +576,23 @@ int main(int argc, char **argv) {
   bool addr_pending = false;
   std::mutex rxq_mutex;
   std::deque<std::vector<uint8_t>> rx_queue;
+  uint8_t peer_seq[16] = {};
+  unsigned peer5g = 0;
   auto enqueue_rx = [&](const iwm::MonFrame &f) {
     if (f.len == 0 || f.len > RADIO_LINK_MAX_PAYLOAD) return;
+    // Like the other radios: follow the phone's 5 GHz AWDL channel. The
+    // service relaunches the radio there when the link is idle.
+    if (awdl::is_awdl_action(f.data, f.len)) {
+      uint8_t seq[16];
+      if (awdl::peer_sequence(f.data, f.len, seq) && std::memcmp(seq, peer_seq, 16) != 0) {
+        std::memcpy(peer_seq, seq, 16);
+        const unsigned ch = awdl::peer_channel(seq);
+        if (ch && ch != peer5g) {
+          peer5g = ch;
+          log_line("event: peer-channel " + std::to_string(ch));
+        }
+      }
+    }
     constexpr size_t kRt = 10;
     uint8_t rt[kRt] = {0, 0, kRt, 0};
     const uint32_t present = (1u << 1) | (1u << 5); // flags + signal
@@ -641,6 +657,7 @@ int main(int argc, char **argv) {
       }
       auto s = std::unique_ptr<iwm::IwmRadioSession>(
           new iwm::IwmRadioSession([](const std::string &line) { log_line(line); }));
+      s->set_country(opt.country);
       std::string error;
       if (!s->open(opt.firmware_dir, static_cast<uint8_t>(opt.channel), opt.width,
                    address, error)) {
