@@ -297,8 +297,12 @@ class IwmRadioSession {
       }
     }
 
-    // Runtime init sequence (iwl_mvm_up / iwm_init_hw): TX_ANT, PHY_DB,
-    // PHY_CONFIG, BT_CONFIG.
+    // Runtime init sequence (iwl_mvm_up / iwm_init_hw): SF INIT_OFF (Linux
+    // iwl_mvm_sf_update from SF_UNINIT), TX_ANT, PHY_DB, PHY_CONFIG, BT_CONFIG.
+    if (_dqa) {
+      cmd::build_sf_cfg_cmd(sf, 3 /* IWM_SF_INIT_OFF */);
+      if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG INIT_OFF", error)) return false;
+    }
     if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "TX_ANT", error)) return false;
     if (!send_phy_db(error)) return false;
     cmd::build_phy_cfg_cmd(phy_cfg, _image.phy_config,
@@ -377,9 +381,8 @@ class IwmRadioSession {
     if (_dqa) {
       // iwm_init_hw order after the PHY contexts (7000 family): TX backoff 0,
       // TEMP_REPORTING_THRESHOLDS (CT_KILL_BY_FW, capa 74), device power.
-      const uint8_t backoff[4] = {0, 0, 0, 0};
-      if (!send_checked(0x7E /* REPLY_THERMAL_MNG_BACKOFF */, backoff, sizeof(backoff),
-                        "THERMAL_BACKOFF", error)) return false;
+      // (No THERMAL_MNG_BACKOFF: with CT_KILL_BY_FW + TEMP_MITIGATION in the
+      // ucode, iwl_mvm_up leaves thermal throttling to the firmware.)
       if (_image.capa_flags[2] & (1u << 10)) {
         // Wide command PHY_OPS_GROUP (4) / 0x04, payload iwm_temp_report_ths_cmd
         // {le32 num_temps, le16 thresholds[8]} all zero; the payload starts

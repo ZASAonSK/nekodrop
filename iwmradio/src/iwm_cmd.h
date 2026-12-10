@@ -335,15 +335,16 @@ inline void build_phy_context_cmd(uint8_t out[kPhyContextBytes], uint8_t channel
   w32(32, 0);  // dsp_cfg_flags
 }
 
-// struct iwm_mac_ctx_cmd (API v1), monitor/listener flavour, 144 bytes:
-//   hdr(16) addr(16) rates/filters(24) qos_flags(4) ac[5]*8(40) union(44)
-// The union is 44 bytes (iwm_mac_data_sta / _go), so it ends at 144. It
-// used to be sent as 140; the AC 3168's API-29 ucode rejects the short
-// command and asserts BAD_COMMAND (error_id 0x38) on the next BINDING.
+// struct iwm_mac_ctx_cmd (API v1), monitor/listener flavour, 148 bytes:
+//   hdr(16) addr(16) rates/filters(24) qos_flags(4) ac[5]*8(40) union(48)
+// The union's largest member is iwm_mac_data_p2p_sta (sta 44 + ctwin 4), so
+// the command is 148 bytes (Linux sizeof(struct iwl_mac_ctx_cmd)). At 140 /
+// 144 the AC 3168 ucode waited for the missing bytes and hit its watchdog
+// (0x34), or asserted BAD_COMMAND on the next command.
 // monitor path (itlwm iwm_mac_ctxt_cmd_common early-return + monitor filters):
 //   mac_type=LISTENER(2), tsf_id=0, bssid=broadcast, filter=promisc|ctrl|grp|
 //   beacon|probe_req|crc32, rates/qos/ac/union all zero.
-constexpr size_t kMacContextBytes = 144;
+constexpr size_t kMacContextBytes = 148;
 inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
                                   const uint8_t addr[6], uint32_t action = 1,
                                   bool associated = false, uint32_t mac_type = 2) {
@@ -358,7 +359,7 @@ inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
   if (addr) std::memcpy(out + 16, addr, 6);   // node_addr @16, reserved @22
   std::memset(out + 24, 0xFF, 6);             // bssid @24 = broadcast, reserved @30
   // filter_flags @52: cck_rates@32 ofdm@36 protection@40 cck_short@44
-  // short_slot@48 filter@52 qos@56 ac[5]@60..99 union@100..143
+  // short_slot@48 filter@52 qos@56 ac[5]@60..99 union@100..147
   constexpr uint32_t kFilter =
       (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 11) | (1u << 12);
   w32(52, kFilter);
