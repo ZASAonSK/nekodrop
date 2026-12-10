@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "awdl_policy.h"
-#include "bt_restart.h"
 #include "iwm_device.h"
 #include "iwm_cmd.h"
 #include "iwm_dma_pool.h"
@@ -683,7 +682,6 @@ int main(int argc, char **argv) {
       ready = true;
       log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
       log_line("ready on channel " + std::to_string(opt.channel) + ", waiting for a client");
-      restart_intel_bluetooth_async([](const std::string &s) { log_line(s); });
       uint64_t total_rx = 0, total_tx = 0, tx_fail = 0;
       auto last_stat = std::chrono::steady_clock::now();
       std::vector<uint8_t> shm_tx;
