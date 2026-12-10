@@ -6,10 +6,11 @@
 // (Intel, VID 8087) after bring-up brings advertising back. The radio runs
 // under the service's account, which may restart devices.
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <thread>
 
-void log_line(const std::string &s);
+using BtLog = std::function<void(const std::string &)>;
 
 inline std::string run_capture(const std::string &cmd) {
   std::string out;
@@ -21,7 +22,7 @@ inline std::string run_capture(const std::string &cmd) {
   return out;
 }
 
-inline void restart_intel_bluetooth() {
+inline void restart_intel_bluetooth(const BtLog &log_line) {
   const std::string pnputil = "%SystemRoot%\\System32\\pnputil.exe";
   const std::string list =
       run_capture(pnputil + " /enum-devices /class Bluetooth /connected 2>&1");
@@ -41,8 +42,8 @@ inline void restart_intel_bluetooth() {
   log_line("bluetooth: no Intel Bluetooth device to restart");
 }
 
-inline void restart_intel_bluetooth_async() {
-  std::thread([] {
-    try { restart_intel_bluetooth(); } catch (...) {}
+inline void restart_intel_bluetooth_async(BtLog log) {
+  std::thread([log] {
+    try { restart_intel_bluetooth(log); } catch (...) {}
   }).detach();
 }
