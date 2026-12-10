@@ -207,6 +207,12 @@ public sealed partial class Supervisor
             }
             Publish();
             if (bootScan) WifiScan(background: bootBackground);
+            // Intel AC 3165/3168 combo cards: the Bluetooth function stops
+            // advertising once the Wi-Fi firmware is loaded under BT_COEX_WIFI
+            // (publisher status "Waiting"), so the PC could not wake iPhones.
+            // Restarting the BT USB device after bring-up brings it back.
+            if (_profile.Chip == ChipKind.Iwm)
+                _ = Task.Run(() => Card.RestartIntelBluetooth(Say));
         }
         else if (text.StartsWith("bring-up failed: ", StringComparison.Ordinal))
         {
