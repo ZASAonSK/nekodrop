@@ -362,15 +362,20 @@ class IwmRadioSession {
     cmd::build_add_sta_cmd_ex(aux, sizeof(aux), auxp);
     if (!send_checked(cmd::kAddSta, aux, sta_type_api ? sizeof(aux) : sizeof(aux) - 4,
                       "ADD_STA aux", error, true)) return false;
-    uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
-    if (_dqa && fwload::nic_lock(_access)) {
-      _access.write32(regs::HBUS_TARG_WRPTR, (regs::g_tx_queue << 8) | 0);
-      fwload::nic_unlock(_access);
-    }
-    cmd::build_scd_queue_cfg_cmd(scdq, static_cast<uint8_t>(regs::g_tx_queue), 2,
-                                 1 /* IWM_TX_FIFO_BE */, 0, 8, false);
-    if (!send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq),
-                      "SCD_QUEUE_CFG monitor", error)) return false;
+    // Inject queue -> monitor station. On the DQA path this follows Linux
+    // (iwl_mvm_add_snif_sta after binding + quota), further down.
+    auto enable_monitor_queue = [&]() -> bool {
+      uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
+      if (_dqa && fwload::nic_lock(_access)) {
+        _access.write32(regs::HBUS_TARG_WRPTR, (regs::g_tx_queue << 8) | 0);
+        fwload::nic_unlock(_access);
+      }
+      cmd::build_scd_queue_cfg_cmd(scdq, static_cast<uint8_t>(regs::g_tx_queue), 2,
+                                   1 /* IWM_TX_FIFO_BE */, 0, 8, false);
+      return send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq),
+                          "SCD_QUEUE_CFG monitor", error);
+    };
+    if (!_dqa && !enable_monitor_queue()) return false;
 
     // PHY contexts (3 on 7000-series), listener MAC, binding, monitor station.
     for (uint8_t id = 0; id < 3; ++id) {
@@ -415,45 +420,26 @@ class IwmRadioSession {
       // The reply (channel list) is not needed; give the ucode time to apply it.
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (_dqa) {
-      // iwm_disable_beacon_filter: REPLY_BEACON_FILTERING_CMD, 44 zero bytes.
-      uint8_t bfc[44] = {};
-      if (!send_checked(cmd::kBeaconFilterCmd, bfc, sizeof(bfc),
-                        "BEACON_FILTER off", error)) return false;
-    }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr, 1, false, _mac_type);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
                       "MAC_CONTEXT ADD", error, _dqa)) return false;
+    if (_dqa) {
+      // iwl_mvm_mac_ctx_changed / monitor: SF_UNINIT before the binding.
+      cmd::build_sf_cfg_cmd(sf, 2 /* IWM_SF_UNINIT */);
+      if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG UNINIT", error)) return false;
+    }
     std::vector<uint8_t> bind(cmd::kBindingCmdBytes, 0);
     cmd::build_binding_cmd(bind.data());
     if (!send_checked(cmd::kBindingContextCmd, bind.data(), bind.size(),
                       "BINDING_CONTEXT", error, true)) return false;
-    std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
-    cmd::build_add_sta_cmd_ex(sta.data(), sta.size(),
-                              cmd::AddStaParams{2, 0, 1, 1u << regs::g_tx_queue,
-                                                sta_type_api, nullptr});
-    if (!send_checked(cmd::kAddSta, sta.data(),
-                      sta_type_api ? sta.size() : sta.size() - 4,
-                      "ADD_STA monitor", error, true)) return false;
-
-    // iwm_run() follow-up for monitor: MAC MODIFY, SF full-on, multicast,
-    // device power. Beacon filtering/quotas are irrelevant to a pure listener.
-    cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr,
-                               2 /* MODIFY */, true, _mac_type);
-    if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
-                      "MAC_CONTEXT MODIFY", error)) return false;
-    cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true, 4096 /* LEGACY: non-HT node */);
-    if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG FULL_ON", error)) return false;
-    uint8_t mcast[cmd::kMcastFilterBytes] = {};
-    cmd::build_mcast_filter_cmd(mcast, address ? address : kDefaultAddr);
-    if (!send_checked(cmd::kMcastFilterCmd, mcast, sizeof(mcast),
-                      "MCAST_FILTER", error)) return false;
     uint8_t pwr[cmd::kPowerTableBytes] = {};
     cmd::build_power_table_cmd(pwr);
-    if (!send_checked(cmd::kPowerTableCmd, pwr, sizeof(pwr),
-                      "POWER_TABLE", error)) return false;
     if (_dqa) {
+      // Linux monitor start (iwl_mvm_start_ap_ibss-like path for MONITOR):
+      // POWER_TABLE, TIME_QUOTA, then the sniffer queue and station.
+      if (!send_checked(cmd::kPowerTableCmd, pwr, sizeof(pwr),
+                        "POWER_TABLE", error)) return false;
       // No DYNAMIC_QUOTA (capa 44): give binding 0 the whole schedule
       // (iwm_update_quotas, TIME_QUOTA v1 = 4 x {id_and_color, quota,
       // max_duration}); without it the bound PHY gets no air time.
@@ -462,6 +448,33 @@ class IwmRadioSession {
       for (int i = 1; i < 4; ++i) std::memset(q + i * 12, 0xFF, 4); // INVALID
       q[4] = 128; // IWM_MAX_QUOTA
       if (!send_checked(cmd::kTimeQuotaCmd, q, sizeof(q), "TIME_QUOTA", error)) return false;
+      if (!enable_monitor_queue()) return false;
+    }
+    std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
+    cmd::build_add_sta_cmd_ex(sta.data(), sta.size(),
+                              cmd::AddStaParams{2, 0, 1, 1u << regs::g_tx_queue,
+                                                sta_type_api, nullptr});
+    if (!send_checked(cmd::kAddSta, sta.data(),
+                      sta_type_api ? sta.size() : sta.size() - 4,
+                      "ADD_STA monitor", error, true)) return false;
+
+    if (!_dqa) {
+      // iwm_run() follow-up for monitor (older non-DQA path): MAC MODIFY,
+      // SF full-on, device power.
+      cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr,
+                                 2 /* MODIFY */, true, _mac_type);
+      if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
+                        "MAC_CONTEXT MODIFY", error)) return false;
+      cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true, 4096 /* LEGACY: non-HT node */);
+      if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG FULL_ON", error)) return false;
+    }
+    uint8_t mcast[cmd::kMcastFilterBytes] = {};
+    cmd::build_mcast_filter_cmd(mcast, address ? address : kDefaultAddr);
+    if (!send_checked(cmd::kMcastFilterCmd, mcast, sizeof(mcast),
+                      "MCAST_FILTER", error)) return false;
+    if (!_dqa && !send_checked(cmd::kPowerTableCmd, pwr, sizeof(pwr),
+                               "POWER_TABLE", error)) return false;
+    if (_dqa) {
       fwload::g_hold_mac_access = false;
       fwload::nic_unlock(_access);
     }
