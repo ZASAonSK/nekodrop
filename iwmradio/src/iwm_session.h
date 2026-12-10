@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "awdl_policy.h"
 #include "awdl_rate.h"
 #include "iwm_cmd.h"
 #include "iwm_dma.h"
@@ -545,11 +546,13 @@ class IwmRadioSession {
             // Software resend (as the iwx radio): the peer was likely off
             // channel; a lost frame stalls the TCP stream far longer.
             PendingTx p = std::move(_tx_copy[ridx]);
-            if (p.tries < _max_sends && _last_tx_resp - p.t0 < std::chrono::milliseconds(400)) {
+            // An AWDL peer is on our channel only in its availability
+            // windows: keep resending until it is back (iwx: up to 120 sends
+            // in 600 ms, awdl::resend_backoff_us).
+            if (p.tries < _max_sends &&
+                _last_tx_resp - p.t0 < std::chrono::microseconds(awdl::kResendWindowUS)) {
               p.bytes[1] |= 0x08; // retry
-              // Back off: an immediate resend lands while the peer is
-              // still off channel (iwx: awdl::resend_backoff_us).
-              p.not_before = _last_tx_resp + std::chrono::milliseconds(2 * p.tries);
+              p.not_before = _last_tx_resp + std::chrono::microseconds(awdl::resend_backoff_us(p.tries));
               ++_tx_resent;
               std::lock_guard<std::mutex> g(_txq_mutex);
               _txq.push_front(std::move(p));
@@ -639,10 +642,13 @@ class IwmRadioSession {
       PendingTx p;
       {
         std::lock_guard<std::mutex> g(_txq_mutex);
-        if (_txq.empty()) break;
-        if (_txq.front().not_before > std::chrono::steady_clock::now()) break;
-        p = std::move(_txq.front());
-        _txq.pop_front();
+        // First frame not waiting on its resend backoff.
+        const auto now = std::chrono::steady_clock::now();
+        auto it = _txq.begin();
+        while (it != _txq.end() && it->not_before > now) ++it;
+        if (it == _txq.end()) break;
+        p = std::move(*it);
+        _txq.erase(it);
       }
       if (inflight == 0) _last_tx_resp = std::chrono::steady_clock::now();
       const uint8_t idx = static_cast<uint8_t>(_tx_cur);
@@ -1123,7 +1129,7 @@ class IwmRadioSession {
     std::chrono::steady_clock::time_point not_before{};
   };
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
-  unsigned _max_sends = 6;
+  unsigned _max_sends = awdl::kResendMaxAttempts;
   uint32_t _data_rate = 0;
   std::mutex _txq_mutex;
   std::deque<PendingTx> _txq;

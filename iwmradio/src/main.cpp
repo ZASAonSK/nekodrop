@@ -731,7 +731,7 @@ int main(int argc, char **argv) {
             const int got = std::fscanf(rf, "%31s %15s", rb, sb);
             std::fclose(rf);
             const std::string r = got >= 1 ? rb : "6";
-            const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 6u;
+            const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 120u;
             static const struct { const char *n; uint32_t v; } kOfdm[] = {
                 {"6", 0}, {"9", 15}, {"12", 5}, {"18", 7}, {"24", 9}, {"36", 11}, {"48", 1}, {"54", 3}};
             uint32_t v = 0;
