@@ -571,8 +571,9 @@ class IwmRadioSession {
           _tx_copy[ridx].bytes.clear();
           if (_tx_ucast[ridx]) {
             _tx_ucast[ridx] = false;
-            if (!ok) _ladder.note_give_up();
-            else _ladder.note(pl[3] == 0, false /* 20 MHz rates only */);
+            // First-try success climbs, a failure after all retries counts
+            // against the step (four in a row step down), as RateLadder.
+            _ladder.note(ok && pl[3] == 0, false /* 20 MHz rates only */);
           }
         } else if (code == REPLY_RX_PHY_CMD && plen >= 60) {
           _phy_energy = static_cast<uint8_t>(rd32le(pl + 24 + 4) & 0xFF); // non_cfg_phy[1]
@@ -728,7 +729,9 @@ class IwmRadioSession {
     // is set at run time (set_data_rate, from a file the radio watches):
     // 0 = OFDM 6M, otherwise a rate_n_flags value without antenna bits.
     const bool ucast_data = len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
-    const uint32_t rate = ucast_data && _data_rate ? (_data_rate | cmd::tx_ant_bits()) : 0;
+    uint32_t rate = 0;
+    if (ucast_data && _data_rate == kRateLadder) rate = cmd::ladder_rate_n_flags(_ladder.step);
+    else if (ucast_data && _data_rate) rate = _data_rate | cmd::tx_ant_bits();
     _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
                          idx, frame, len, slot_pa, scratch_pa, pc, error,
@@ -1164,7 +1167,10 @@ class IwmRadioSession {
   };
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
   unsigned _max_sends = awdl::kResendMaxAttempts;
-  uint32_t _data_rate = 0;
+public:
+  static constexpr uint32_t kRateLadder = 0xFFFFFFFFu; // set_data_rate: follow awdl::RateLadder
+private:
+  uint32_t _data_rate = kRateLadder;
   bool _data_ack = true;
   bool _qos_normal_ack = false;
   unsigned _tx_resp_logged = 0, _tx_data_logged = 0;

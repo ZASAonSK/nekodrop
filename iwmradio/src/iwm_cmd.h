@@ -498,7 +498,7 @@ inline void build_binding_cmd(uint8_t out[kBindingCmdBytes], uint32_t action = 1
 // REPLY_ADD_STA (0x18), struct iwm_add_sta_cmd (48 B), monitor/listener flavour
 // (itlwm iwm_add_sta_cmd with ic_opmode == IEEE80211_M_MONITOR):
 //   sta_id = IWM_MONITOR_STA_ID(2), station_type = GENERAL_PURPOSE(1),
-//   addr = broadcast, tfd_queue_msk = 1 << IWM_AUX_QUEUE(15).
+//   addr = etheranyaddr (zeros), tfd_queue_msk = 1 << IWM_AUX_QUEUE(15).
 // This station is what makes the uCode deliver RX frames to the host in
 // monitor mode; without it only ALIVE/notifications arrive.
 constexpr size_t kAddStaCmdBytes = 48; // v10; v7 is 44 bytes (no station_type)
@@ -508,7 +508,7 @@ struct AddStaParams {
   uint8_t station_type = 1;  // IWM_STA_GENERAL_PURPOSE
   uint32_t queue_mask = 1u << 15;
   bool sta_type_api = false; // UCODE_API_STA_TYPE -> v10 layout
-  const uint8_t *addr = nullptr; // nullptr = broadcast (etheranyaddr)
+  const uint8_t *addr = nullptr; // nullptr = etheranyaddr (all zeros)
 };
 
 inline void build_add_sta_cmd_ex(uint8_t *out, size_t cap,
@@ -528,7 +528,11 @@ inline void build_add_sta_cmd_ex(uint8_t *out, size_t cap,
   w16(2, 0xFFFF);                         // tid_disable_tx = all (no BA)
   w32(4, p.mac_id);                       // mac_id_n_color
   if (p.addr) std::memcpy(out + 8, p.addr, 6);
-  else std::memset(out + 8, 0xFF, 6);     // broadcast (etheranyaddr)
+  // etheranyaddr is 00:00:00:00:00:00 (OpenBSD if_ethersubr.c; iwx
+  // add_monitor_sta). ff:ff:ff:ff:ff:ff made the ucode treat everything
+  // sent through this station as group traffic: one attempt, no ACK
+  // awaited, status 0x83 with failure_frame 0 for every unicast frame.
+  else std::memset(out + 8, 0x00, 6);
   out[16] = p.sta_id;
   out[17] = 0;                            // modify_mask = 0 for ADD
   // itlwm sets the FAT/MIMO masks even for monitor stations.

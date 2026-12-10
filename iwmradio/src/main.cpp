@@ -754,13 +754,14 @@ int main(int argc, char **argv) {
             const bool ack = got < 3 || ab[0] != '0';
             const bool qn = got >= 4 && qb[0] == '1';
             std::fclose(rf);
-            const std::string r = got >= 1 ? rb : "6";
+            const std::string r = got >= 1 ? rb : "auto";
             const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 120u;
             static const struct { const char *n; uint32_t v; } kOfdm[] = {
                 {"6", 0}, {"9", 15}, {"12", 5}, {"18", 7}, {"24", 9}, {"36", 11}, {"48", 1}, {"54", 3}};
             uint32_t v = 0;
             bool known = false;
             for (const auto &o : kOfdm) if (r == o.n) { v = o.v; known = true; }
+            if (r == "auto") { v = iwm::IwmRadioSession::kRateLadder; known = true; }
             if (!known && r.size() == 4 && r.compare(0, 3, "mcs") == 0 && r[3] >= '0' && r[3] <= '7') {
               v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
               known = true;
