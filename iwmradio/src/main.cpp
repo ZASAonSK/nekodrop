@@ -682,7 +682,7 @@ int main(int argc, char **argv) {
       ready = true;
       log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
       log_line("ready on channel " + std::to_string(opt.channel) + ", waiting for a client");
-      uint64_t total_rx = 0, total_tx = 0, tx_fail = 0;
+      uint64_t total_rx = 0, total_tx = 0;
       auto last_stat = std::chrono::steady_clock::now();
       std::vector<uint8_t> shm_tx;
       while (!stopping()) {
@@ -698,18 +698,20 @@ int main(int argc, char **argv) {
         // awdld sends TX through the shared-memory ring once HELLO advertised
         // it (shm_cap_flag), not as RADIO_LINK_TX pipe messages: drain it
         // here, on the thread that owns the session.
-        for (int k = 0; k < 64 && pipe.pop_shm_tx(shm_tx); ++k) {
+        // Leave frames in awdld's ring while ours is backed up.
+        for (int k = 0; k < 64 && session->tx_queued() < 256 && pipe.pop_shm_tx(shm_tx); ++k) {
           size_t at = 0;
           if (shm_tx.size() >= 4) {
             const uint16_t rt = static_cast<uint16_t>(shm_tx[2] | (shm_tx[3] << 8));
             if (rt <= shm_tx.size()) at = rt;
           }
-          if (at < shm_tx.size() && session->inject(shm_tx.data() + at, shm_tx.size() - at)) {
-            if (++total_tx <= 3 || total_tx % 500 == 0)
-              log_line("tx: injected " + std::to_string(total_tx) + " frame(s)");
-          } else if (++tx_fail <= 3 || tx_fail % 500 == 0) {
-            log_line("tx: iwm injection failed (" + std::to_string(tx_fail) + ")");
-          }
+          if (at < shm_tx.size()) session->queue_tx(shm_tx.data() + at, shm_tx.size() - at);
+        }
+        if (unsigned sent = session->pump_tx()) {
+          const uint64_t before = total_tx;
+          total_tx += sent;
+          if (before < 3 || total_tx / 500 != before / 500)
+            log_line("tx: injected " + std::to_string(total_tx) + " frame(s)");
         }
         int n = session->poll(enqueue_rx);
         if (n) {
@@ -796,8 +798,7 @@ int main(int argc, char **argv) {
         const uint8_t *frame = payload.data() + at;
         const size_t frame_len = payload.size() - at;
         if (session) {
-          if (!session->inject(frame, frame_len))
-            log_line("tx: iwm injection failed");
+          session->queue_tx(frame, frame_len);
         } else {
           TxRate rate{};
           dev.transmit(frame, frame_len, rate);

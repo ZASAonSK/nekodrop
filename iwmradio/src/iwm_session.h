@@ -24,9 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -538,11 +540,25 @@ class IwmRadioSession {
           // Rate ladder: first-attempt outcome, and a give-up when every
           // retry failed (iwx radio_main). pl[3] = failure_frame (retries).
           const uint8_t ridx = rb[off + 6];
+          _last_tx_resp = std::chrono::steady_clock::now();
+          if (!ok && !_tx_copy[ridx].bytes.empty()) {
+            // Software resend (as the iwx radio): the peer was likely off
+            // channel; a lost frame stalls the TCP stream far longer.
+            PendingTx p = std::move(_tx_copy[ridx]);
+            if (p.tries < kMaxSends && _last_tx_resp - p.t0 < std::chrono::milliseconds(400)) {
+              p.bytes[1] |= 0x08; // retry
+              ++_tx_resent;
+              std::lock_guard<std::mutex> g(_txq_mutex);
+              _txq.push_front(std::move(p));
+            } else {
+              ++_tx_gave_up;
+            }
+          }
+          _tx_copy[ridx].bytes.clear();
           if (_tx_ucast[ridx]) {
             _tx_ucast[ridx] = false;
-            const bool wide80 = _channel > 14 && _width >= 80;
             if (!ok) _ladder.note_give_up();
-            else _ladder.note(pl[3] == 0, wide80);
+            else _ladder.note(pl[3] == 0, false /* 20 MHz rates only */);
           }
         } else if (code == REPLY_RX_PHY_CMD && plen >= 60) {
           _phy_energy = static_cast<uint8_t>(rd32le(pl + 24 + 4) & 0xFF); // non_cfg_phy[1]
@@ -583,6 +599,53 @@ class IwmRadioSession {
   bool open() const { return _open; }
 
   // Inject one raw 802.11 frame (no radiotap, no FCS) through monitor queue 15.
+  // Queue a frame for TX (any thread); pump_tx() sends it.
+  void queue_tx(const uint8_t *frame, size_t len) {
+    if (!frame || !len) return;
+    PendingTx p;
+    p.bytes.assign(frame, frame + len);
+    p.t0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> g(_txq_mutex);
+    _txq.push_back(std::move(p));
+  }
+  size_t tx_queued() {
+    std::lock_guard<std::mutex> g(_txq_mutex);
+    return _txq.size();
+  }
+  // Send queued frames while fewer than kMaxInflight are unanswered: each
+  // in-flight frame owns one of kSlotPages command pages (idx % 64), so
+  // sending past that overwrote commands the firmware was still reading
+  // (lost frames, 0x83, and ucode asserts under load).
+  unsigned pump_tx() {
+    unsigned sent = 0;
+    for (;;) {
+      unsigned inflight = static_cast<unsigned>(_tx_count - _tx_resp_total - _tx_resp_lost);
+      if (inflight >= kMaxInflight) {
+        // A missing TX response must not stall TX for good.
+        if (std::chrono::steady_clock::now() - _last_tx_resp < std::chrono::milliseconds(250)) break;
+        _tx_resp_lost += inflight;
+        _last_tx_resp = std::chrono::steady_clock::now();
+      }
+      PendingTx p;
+      {
+        std::lock_guard<std::mutex> g(_txq_mutex);
+        if (_txq.empty()) break;
+        p = std::move(_txq.front());
+        _txq.pop_front();
+      }
+      if (inflight == 0) _last_tx_resp = std::chrono::steady_clock::now();
+      const uint8_t idx = static_cast<uint8_t>(_tx_cur);
+      if (!inject(p.bytes.data(), p.bytes.size())) continue;
+      ++sent;
+      const auto &f = p.bytes;
+      if (f.size() >= 24 && (f[0] & 0x0C) == 0x08 && !(f[4] & 0x01)) {
+        ++p.tries;
+        _tx_copy[idx] = std::move(p);
+      }
+    }
+    return sent;
+  }
+
   bool inject(const uint8_t *frame, size_t len) {
     if (!_open || !_cmd || !frame || !len) return false;
     const DmaSegment *ring_seg = seg("tx-ring");
@@ -607,17 +670,17 @@ class IwmRadioSession {
     std::string error;
     // Unicast data follows the awdl::RateLadder (as the iwx radio does);
     // everything else goes at OFDM 6M with 3 retries.
-    // Off for now: with the ladder (24M+, 15 retries) the AC 3168 ucode
-    // asserted mid-transfer twice (0xEDC, 0x1036); 6M with 3 retries ran a
-    // whole 74 MB transfer at 2.2 MB/s.
-    constexpr bool kUseRateLadder = false;
+    // The 0xEDC/0x1036 asserts came with unbounded fire-and-forget TX
+    // (command pages reused while in flight, see pump_tx). Ladder kept to
+    // 20 MHz rates (24M, HT MCS 4/5/7) and 3 retries; pump_tx resends.
+    constexpr bool kUseRateLadder = true;
     const bool ucast_data = kUseRateLadder &&
                             len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
     const uint32_t rate = ucast_data ? cmd::ladder_rate_n_flags(_ladder.step) : 0;
     _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
                          idx, frame, len, slot_pa, scratch_pa, pc, error,
-                         rate, ucast_data ? 15 : 3)) {
+                         rate, 3)) {
       L("tx: prepare failed: " + error); return false;
     }
     _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
@@ -694,9 +757,10 @@ class IwmRadioSession {
                   rd16le(st), rd16le(st + 4));
     std::string s = std::string("rx-status ") + b;
     {
-      char t[128];
-      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X rate-step=%u",
-                    _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _ladder.step);
+      char t[192];
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate-step=%u",
+                    _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _tx_resent, _tx_gave_up,
+                    _tx_resp_lost, _ladder.step);
       s += t;
     }
     unsigned counts[256] = {};
@@ -1040,6 +1104,18 @@ class IwmRadioSession {
   size_t _tx_count = 0;
   std::string _country;
   awdl::RateLadder _ladder;
+  struct PendingTx {
+    std::vector<uint8_t> bytes;
+    std::chrono::steady_clock::time_point t0;
+    unsigned tries = 0;
+  };
+  static constexpr unsigned kMaxInflight = 48; // < kSlotPages
+  static constexpr unsigned kMaxSends = 6;
+  std::mutex _txq_mutex;
+  std::deque<PendingTx> _txq;
+  PendingTx _tx_copy[256];
+  std::chrono::steady_clock::time_point _last_tx_resp{};
+  unsigned _tx_resent = 0, _tx_gave_up = 0, _tx_resp_lost = 0;
   bool _tx_ucast[256] = {};
   unsigned _width = 20;
   bool _fw_error_logged = false;
