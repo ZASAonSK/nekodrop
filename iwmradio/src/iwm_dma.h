@@ -164,7 +164,10 @@ inline DoorbellPlan arm_rx(uint64_t status_pa, uint64_t rbd_pa) {
   auto lo = [](uint64_t a) { return static_cast<uint32_t>(a & 0xFFFFFFFFu); };
   p.writes.push_back({regs::FH_RSCSR_CHNL0_STTS_WPTR_REG, lo(status_pa >> 4)});
   p.writes.push_back({regs::FH_RSCSR_CHNL0_RBDCB_BASE_REG, lo(rbd_pa >> 8)});
-  p.writes.push_back({regs::FH_RSCSR_CHNL0_RBDCB_WPTR_REG, kRxRingEntries});
+  // Driver write pointer: (N - 1) rounded down to 8, the most iwlwifi ever
+  // publishes. N itself equals 0 modulo the ring size.
+  p.writes.push_back({regs::FH_RSCSR_CHNL0_RBDCB_WPTR_REG,
+                      static_cast<uint32_t>((kRxRingEntries - 1) & ~size_t(7))});
   p.writes.push_back({regs::FH_MEM_RCSR_CHNL0_CONFIG_REG, rx_config_value()});
   return p;
 }

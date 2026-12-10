@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -431,8 +432,10 @@ inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
 constexpr size_t kBtConfigBytes = 8;
 inline void build_bt_config_cmd(uint8_t out[kBtConfigBytes]) {
   std::memset(out, 0, kBtConfigBytes);
-  out[0] = 0x01;        // IWM_BT_COEX_NW
-  out[4] = (1u << 2) | (1u << 4); // SYNC2SCO | HIGH_BAND_RET
+  // iwm_send_bt_init_conf: mode IWM_BT_COEX_WIFI (3), modules HIGH_BAND_RET.
+  // NW mode (1) made the ucode arbitrate with BT once a MAC went active.
+  out[0] = 0x03;
+  out[4] = 1u << 4;
 }
 
 // struct iwm_phy_cfg_cmd, 12 bytes (IWM_PHY_CONFIGURATION_CMD 0x6a).
@@ -451,18 +454,20 @@ inline void build_phy_cfg_cmd(uint8_t out[kPhyConfigBytes], uint32_t phy_cfg,
 // struct iwm_sf_cfg_cmd, 92 bytes (IWM_REPLY_SF_CFG_CMD 0xd1).
 constexpr size_t kSfCfgBytes = 92;
 inline void build_sf_cfg_cmd(uint8_t out[kSfCfgBytes], uint32_t state,
-                             bool full_on_timeouts = false) {
+                             bool full_on_timeouts = false,
+                             uint32_t full_on_watermark = 8192) {
   std::memset(out, 0, kSfCfgBytes);
   auto w32 = [&](size_t off, uint32_t v) {
     for (int b = 0; b < 4; ++b) out[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
   w32(0, state);
   w32(4, 4096);  // watermark[LONG_DELAY_ON] = SCAN
-  w32(8, 8192);  // watermark[FULL_ON] = MIMO2 (or LEGACY 4096; both valid)
+  w32(8, full_on_watermark); // MIMO2 (8192) unassociated; LEGACY (4096) for a non-HT node
+  // Each scenario is {AGING, IDLE} (iwm_sf_full_timeout[_def]).
   static const uint32_t kDef[5][2] = {
-      {160, 400}, {160, 400}, {160, 400}, {160, 400}, {160, 400}};
+      {400, 160}, {400, 160}, {400, 160}, {400, 160}, {400, 160}};
   static const uint32_t kFull[5][2] = {
-      {320, 2016}, {320, 2016}, {2016, 10016}, {320, 2016}, {320, 2016}};
+      {2016, 320}, {2016, 320}, {10016, 2016}, {2016, 320}, {2016, 320}};
   for (int i = 0; i < 5; ++i) {
     for (int j = 0; j < 2; ++j) {
       w32(12 + (i * 2 + j) * 4, 1000000); // long_delay_timeouts
@@ -566,6 +571,10 @@ class CommandChannel {
                 static_cast<uint32_t>((_ring.pa >> 8) & 0x0FFFFFFFu));
   }
 
+  // Called on every poll while waiting for a reply (the session uses it to
+  // hand RX buffers back once air frames are flowing).
+  std::function<void()> on_wait;
+
   // A hardware reset (INIT -> REGULAR ucode reload) clears the firmware's
   // command queue state. Restart our TFD index from slot 0 to stay in sync.
   void reset() { _cur = 0; }
@@ -658,6 +667,7 @@ class CommandChannel {
             return true;
           }
         }
+        if (on_wait) on_wait();
         sleep_us(500);
       }
       return false;

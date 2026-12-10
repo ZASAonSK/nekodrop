@@ -72,11 +72,21 @@ inline void sleep_us(unsigned us) {
 // nic_lock: acquire MAC access via CSR_GP_CNTRL MAC_ACCESS_REQ, wait for the
 // hardware to grant it. Mirrors iwm_nic_lock (set MAC_ACCESS_REQ, poll until
 // MAC_CLOCK_READY stays set). Returns false on timeout.
+// While set, nic_unlock() leaves MAC_ACCESS_REQ asserted. The 7000 family
+// must not doze while host commands are in flight (iwm_send_cmd takes the
+// NIC lock for the first queued command and iwm_cmd_done drops it after the
+// last; iwm_init_hw holds it across the whole REGULAR sequence; Linux calls
+// it apmg_wake_up_wa). The session sets this for the REGULAR bring-up.
+inline bool g_hold_mac_access = false;
+
 inline bool nic_lock(HwAccess &hw, unsigned max_polls = 1000) {
   hw.set_bits(regs::CSR_GP_CNTRL, regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
   for (unsigned i = 0; i < max_polls; ++i) {
     const uint32_t v = hw.read32(regs::CSR_GP_CNTRL);
-    if ((v & regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY) &&
+    // iwm_nic_lock: clock ready AND not going to sleep.
+    if ((v & (regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY |
+              regs::CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP)) ==
+            regs::CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY &&
         (v & regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ))
       return true;
     sleep_us(10);
@@ -85,6 +95,7 @@ inline bool nic_lock(HwAccess &hw, unsigned max_polls = 1000) {
 }
 
 inline void nic_unlock(HwAccess &hw) {
+  if (g_hold_mac_access) return;
   hw.clear_bits(regs::CSR_GP_CNTRL, regs::CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
 }
 
@@ -204,9 +215,10 @@ inline void arm_rx_ring(HwAccess &hw, const RxAliveRing &ring, BringUpLog &log) 
   // this the ALIVE packet lands (early boot) but command replies may not
   // have a buffer to post into. Added alone (no CSR ack / retries) to test
   // whether it removes the intermittent 'no reply' on the real 3165.
-  hw.write32(regs::RFH_Q0_FRBDCB_WIDX_TRG, 8);
+  // (RFH_Q0_FRBDCB_WIDX_TRG is a 9000-series MQ register; on the 7000 family
+  // 0x1C80 is inside the RSSR block, so it is no longer written.)
   log.add("rx: armed " + std::to_string(ring.rb_count) +
-          " RBs, WIDX_TRG=8 (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
+          " RBs (status pa=0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%llX",
               static_cast<unsigned long long>(ring.status->pa)); return std::string(b); }() + ")");
 }
 
@@ -569,6 +581,7 @@ inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
     write_prph(hw, SCD_TXFACT, 0);
     nic_unlock(hw);
   }
+  const bool fh_locked = nic_lock(hw); // iwm_nic_tx_init writes KW/CBBC locked
   if (kw_pa) {
     hw.write32(FH_KW_MEM_ADDR_REG, static_cast<uint32_t>(kw_pa >> 4));
     char b[64];
@@ -582,6 +595,7 @@ inline bool start_hw(HwAccess &hw, BringUpLog &log, std::string &error,
             [&] { char b[16]; std::snprintf(b, sizeof(b), "%08X",
                   static_cast<uint32_t>((cmd_ring_pa >> 8) & 0x0FFFFFFFu)); return std::string(b); }());
   }
+  if (fh_locked) nic_unlock(hw);
   if (set_bits_prph_locked(hw, SCD_GP_CTRL,
                            SCD_GP_CTRL_AUTO_ACTIVE_MODE | SCD_GP_CTRL_ENABLE_31_QUEUES)) {
     char b[64];

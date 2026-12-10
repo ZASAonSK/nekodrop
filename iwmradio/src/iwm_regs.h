@@ -68,6 +68,7 @@ constexpr uint32_t CSR_RESET_LINK_PWR_MGMT_DISABLED    = 0x80000000;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY = 0x00000001;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_INIT_DONE       = 0x00000004;
 constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ  = 0x00000008;
+constexpr uint32_t CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP  = 0x00000010;
 constexpr uint32_t CSR_RESET_REG_FLAG_MASTER_DISABLED    = 0x00000004;
 constexpr uint32_t CSR_RESET_REG_FLAG_STOP_MASTER        = 0x00000040;
 constexpr uint32_t CSR_RESET_REG_FLAG_SW_RESET           = 0x00000080; // bit 7 (was wrongly 0x800)
@@ -152,8 +153,12 @@ constexpr uint32_t FH_MEM_TSSR_TX_STATUS_REG     = FH_MEM_TSSR_LOWER_BOUND + 0x0
 constexpr uint32_t FH_MEM_TSSR_TX_ERROR_REG      = FH_MEM_TSSR_LOWER_BOUND + 0x018;
 
 inline uint32_t FH_MEM_CBBC_QUEUE(unsigned q) {
-  // 7000-series: 16 base pointers at 0x19D0, 4 bytes apart.
-  return FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * q;
+  // IWM_FH_MEM_CBBC_QUEUE: queues 0-15 at 0x19D0, 16-19 at 0x1BF0,
+  // 20-31 at 0x1B20 (4 bytes apart). The old 0x19D0+4q for every q hit
+  // unrelated FH registers for q >= 16.
+  if (q < 16) return FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * q;
+  if (q < 20) return FH_MEM_LOWER_BOUND + 0xBF0 + 4 * (q - 16);
+  return FH_MEM_LOWER_BOUND + 0xB20 + 4 * (q - 20);
 }
 inline uint32_t FH_TCSR_CHNL_TX_CONFIG_REG(unsigned ch) {
   return FH_MEM_TCSR_LOWER_BOUND + 0x20 * ch;

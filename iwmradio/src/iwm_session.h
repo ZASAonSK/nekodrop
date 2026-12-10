@@ -209,13 +209,13 @@ class IwmRadioSession {
       L(b);
     }
     const uint8_t ant[4] = {_valid_tx, 0, 0, 0};
-    if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "INIT TX_ANT", error)) return false;
     uint8_t bt[cmd::kBtConfigBytes] = {};
     cmd::build_bt_config_cmd(bt);
     if (!send_checked(cmd::kBtConfig, bt, sizeof(bt), "INIT BT_CONFIG", error)) return false;
     uint8_t sf[cmd::kSfCfgBytes] = {};
     cmd::build_sf_cfg_cmd(sf, 3 /* IWM_SF_INIT_OFF */);
     if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "INIT SF_CONFIG", error)) return false;
+    if (!send_checked(cmd::kTxAntConfigCmd, ant, sizeof(ant), "INIT TX_ANT", error)) return false;
     uint8_t phy_cfg[cmd::kPhyConfigBytes] = {};
     cmd::build_phy_cfg_cmd(phy_cfg, _image.phy_config,
                            _image.default_calib[1].flow_trigger,
@@ -282,6 +282,20 @@ class IwmRadioSession {
     // out of receive buffers mid-reply.
     capture_rx_baseline();
     _recycle_rx = true;
+    // While waiting for a reply, hand RBs back only when most are used up
+    // (clearing a just-closed RB could drop the reply being waited for).
+    _cmd->on_wait = [this] {
+      if (_recycle_rx && rx_backlog() > _rx.rb_count * 5 / 8) recycle_rx();
+    };
+    if (_dqa) {
+      fwload::g_hold_mac_access = false;
+      if (fwload::nic_lock(_access)) {
+        fwload::g_hold_mac_access = true;
+        L("nic: holding MAC access for the REGULAR command sequence");
+      } else {
+        L("nic: WARNING could not take MAC access for the REGULAR sequence");
+      }
+    }
 
     // Runtime init sequence (iwl_mvm_up / iwm_init_hw): TX_ANT, PHY_DB,
     // PHY_CONFIG, BT_CONFIG.
@@ -360,6 +374,24 @@ class IwmRadioSession {
       if (!send_checked(cmd::kPhyContextCmd, phy, sizeof(phy),
                         "PHY_CONTEXT", error, _dqa)) return false;
     }
+    if (_dqa) {
+      // iwm_init_hw order after the PHY contexts (7000 family): TX backoff 0,
+      // TEMP_REPORTING_THRESHOLDS (CT_KILL_BY_FW, capa 74), device power.
+      const uint8_t backoff[4] = {0, 0, 0, 0};
+      if (!send_checked(0x7E /* REPLY_THERMAL_MNG_BACKOFF */, backoff, sizeof(backoff),
+                        "THERMAL_BACKOFF", error)) return false;
+      if (_image.capa_flags[2] & (1u << 10)) {
+        // Wide command PHY_OPS_GROUP (4) / 0x04, payload iwm_temp_report_ths_cmd
+        // {le32 num_temps, le16 thresholds[8]} all zero; the payload starts
+        // with the rest of the wide header {le16 len, reserved, version}.
+        uint8_t ths[4 + 20] = {20, 0, 0, 0};
+        if (!send_wide(0x04, 0x04, ths, sizeof(ths), "TEMP_REPORT_THS", error)) return false;
+      }
+      uint8_t dpwr[cmd::kPowerTableBytes] = {};
+      cmd::build_power_table_cmd(dpwr);
+      if (!send_checked(cmd::kPowerTableCmd, dpwr, sizeof(dpwr),
+                        "POWER_TABLE device", error)) return false;
+    }
     // LAR firmware (AC 3168, API 29) keeps the radio off every channel until
     // it has a regulatory domain; the 3165's 7265-17 ucode has no LAR. Like
     // iwm_init_hw / iwl_mvm_init_mcc, ask for the world domain "ZZ" before
@@ -379,32 +411,11 @@ class IwmRadioSession {
       // The reply (channel list) is not needed; give the ucode time to apply it.
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    // AC 3168 diagnosis: BINDING asserts BAD_COMMAND after a LISTENER MAC.
-    // Alternate the MAC type between bring-up attempts (the service retries
-    // a failed radio several times) so one AirDrop toggle tests both the
-    // monitor LISTENER MAC and a BSS_STA MAC (the path OpenBSD runs on this
-    // card), with the monitor filters either way.
-    _mac_type = 2;
     if (_dqa) {
-      const char *pd = std::getenv("ProgramData");
-      const std::string path = std::string(pd ? pd : "C:/ProgramData") + "/nekodrop/iwm-variant.txt";
-      unsigned n = 0;
-      { std::ifstream in(path); in >> n; }
-      { std::ofstream out(path, std::ios::trunc); out << (n + 1); }
-      _mac_type = (n & 1) ? 5 : 2;
-      L("variant " + std::to_string(n) + ": MAC type " +
-        (_mac_type == 2 ? "LISTENER" : "BSS_STA"));
-    }
-    if (_dqa) {
-      // iwm_init_hw (7000 family): tx backoff 0, then device power (CAM for
-      // monitor), both before any MAC context.
-      const uint8_t backoff[4] = {0, 0, 0, 0};
-      if (!send_checked(0x7E /* REPLY_THERMAL_MNG_BACKOFF */, backoff, sizeof(backoff),
-                        "THERMAL_BACKOFF", error)) return false;
-      uint8_t dpwr[cmd::kPowerTableBytes] = {};
-      cmd::build_power_table_cmd(dpwr);
-      if (!send_checked(cmd::kPowerTableCmd, dpwr, sizeof(dpwr),
-                        "POWER_TABLE device", error)) return false;
+      // iwm_disable_beacon_filter: REPLY_BEACON_FILTERING_CMD, 44 zero bytes.
+      uint8_t bfc[44] = {};
+      if (!send_checked(cmd::kBeaconFilterCmd, bfc, sizeof(bfc),
+                        "BEACON_FILTER off", error)) return false;
     }
     std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
     cmd::build_mac_context_cmd(mac.data(), address ? address : kDefaultAddr, 1, false, _mac_type);
@@ -428,7 +439,7 @@ class IwmRadioSession {
                                2 /* MODIFY */, true, _mac_type);
     if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
                       "MAC_CONTEXT MODIFY", error)) return false;
-    cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true);
+    cmd::build_sf_cfg_cmd(sf, 1 /* IWM_SF_FULL_ON */, true, 4096 /* LEGACY: non-HT node */);
     if (!send_checked(cmd::kSfCfgCmd, sf, sizeof(sf), "SF_CONFIG FULL_ON", error)) return false;
     uint8_t mcast[cmd::kMcastFilterBytes] = {};
     cmd::build_mcast_filter_cmd(mcast, address ? address : kDefaultAddr);
@@ -438,6 +449,18 @@ class IwmRadioSession {
     cmd::build_power_table_cmd(pwr);
     if (!send_checked(cmd::kPowerTableCmd, pwr, sizeof(pwr),
                       "POWER_TABLE", error)) return false;
+    if (_dqa) {
+      // No DYNAMIC_QUOTA (capa 44): give binding 0 the whole schedule
+      // (iwm_update_quotas, TIME_QUOTA v1 = 4 x {id_and_color, quota,
+      // max_duration}); without it the bound PHY gets no air time.
+      uint8_t q[48];
+      std::memset(q, 0, sizeof(q));
+      for (int i = 1; i < 4; ++i) std::memset(q + i * 12, 0xFF, 4); // INVALID
+      q[4] = 128; // IWM_MAX_QUOTA
+      if (!send_checked(cmd::kTimeQuotaCmd, q, sizeof(q), "TIME_QUOTA", error)) return false;
+      fwload::g_hold_mac_access = false;
+      fwload::nic_unlock(_access);
+    }
     L("monitor contexts set on channel " + std::to_string(channel));
 
     _channel = channel;
@@ -612,14 +635,17 @@ class IwmRadioSession {
   // are scarce on the 3165 (~200-550), so reuse a small ring of physical pages
   // instead of reserving 256 pages per queue. The firmware command index / TFD
   // index still use the full 0..255 sequence; only the physical page is reused.
-  static constexpr size_t kSlotPages = 8;
+  static constexpr size_t kSlotPages = 64; // > any fire-and-forget backlog
   // The sub-4 GiB pool on the 3165 is heavily fragmented (measured: 698 pages
   // but longest contiguous run = 6, zero 8-page runs). The TFD rings must be
   // physically contiguous (the FH engine walks CBBC base + idx), so an 8-page
   // ring cannot be placed at all. One page holds 32 TFDs and needs only a
   // single free page -- always available. 32 in-flight commands/TX frames is
   // ample for a serial monitor client.
-  static constexpr size_t kRingEntries = 32;
+  // The FH/SCD index a TFD ring modulo 256 (TFD_QUEUE_SIZE_MAX). A shorter
+  // ring wrapped our write pointer at 32 while the hardware went on fetching
+  // TFDs 32..255 from past the end of the ring.
+  static constexpr size_t kRingEntries = 256;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
   static const uint8_t kDefaultAddr[6];
@@ -635,9 +661,10 @@ class IwmRadioSession {
   // by idx is also unsafe.
   bool send_checked(uint8_t code, const uint8_t *payload, size_t len,
                     const char *name, std::string &error,
-                    bool want_resp = false, bool quiet = false) {
+                    bool want_resp = false, bool quiet = false, uint8_t group = 0) {
     if (_recycle_rx) recycle_rx();
-    const uint32_t status = _cmd->send(code, 0, payload, len, want_resp,
+    // group != 0: wide command (the payload carries {len, reserved, version}).
+    const uint32_t status = _cmd->send(code, group, payload, len, want_resp,
                                        *_rx.buffers, _rx.rb_count, error);
     // A fire-and-forget command gets no reply, so a ucode assert it causes
     // would only show up later. Check the SW_ERR/HW_ERR causes after every
@@ -661,6 +688,17 @@ class IwmRadioSession {
     }
     if (!quiet) L(std::string(name) + (want_resp ? " ok (reply)" : " sent"));
     return true;
+  }
+
+  bool send_wide(uint8_t opcode, uint8_t group, const uint8_t *payload, size_t len,
+                 const char *name, std::string &error) {
+    return send_checked(opcode, payload, len, name, error, false, false, group);
+  }
+
+  size_t rx_backlog() const {
+    if (!_rx.status) return 0;
+    const size_t mask = _rx.rb_count - 1;
+    return (((rd16le(_rx.status->va) & 0x0FFF) & mask) - _rb_cur) & mask;
   }
 
   // Every packet in the RX buffers. Packets are packed into an RB at

@@ -584,8 +584,8 @@ int main() {
   {
     uint8_t bt[iwm::cmd::kBtConfigBytes] = {};
     iwm::cmd::build_bt_config_cmd(bt);
-    check(bt[0] == 1 && bt[4] == ((1u << 2) | (1u << 4)),
-          "cmd: BT_CONFIG uses NW mode + SYNC2SCO/HIGH_BAND_RET");
+    check(bt[0] == 3 && bt[4] == (1u << 4),
+          "cmd: BT_CONFIG uses WIFI mode + HIGH_BAND_RET (iwm_send_bt_init_conf)");
     uint8_t pc[iwm::cmd::kPhyConfigBytes] = {};
     iwm::cmd::build_phy_cfg_cmd(pc, 0x00330018, 0x008c15fb, 0);
     check(pc[0] == 0x18,
@@ -595,6 +595,13 @@ int main() {
     check(sf[0] == 3 && sf[4] == 0x00 && sf[5] == 0x10 &&
               sf[12] == 0x40 && sf[13] == 0x42,
           "cmd: SF_CONFIG INIT_OFF payload has watermark + aging timers");
+    // full_on_timeouts[0] = {AGING 400, IDLE 160}
+    check(sf[52] == 0x90 && sf[53] == 0x01 && sf[56] == 160,
+          "cmd: SF_CONFIG default timeouts are {aging, idle}");
+    check(iwm::regs::FH_MEM_CBBC_QUEUE(16) == 0x1BF0 &&
+              iwm::regs::FH_MEM_CBBC_QUEUE(20) == 0x1B20 &&
+              iwm::regs::FH_MEM_CBBC_QUEUE(15) == 0x1A0C,
+          "CBBC queues 16-19 / 20-31 use their own banks");
     uint8_t scd[iwm::cmd::kScdQueueCfgBytes] = {};
     iwm::cmd::build_scd_queue_cfg_cmd(scd, 15, 2, 1, 0, 8, false);
     check(scd[1] == 2 && scd[3] == 15 && scd[4] == 1 && scd[6] == 1 &&
