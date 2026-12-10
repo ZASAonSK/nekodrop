@@ -150,6 +150,17 @@ constexpr size_t kTxTb0Bytes = 20;
 constexpr uint8_t kTxQueue = 15;      // IWM_AUX_QUEUE (non-DQA)
 constexpr uint8_t kMonitorStaId = 2;  // IWM_MONITOR_STA_ID
 constexpr uint32_t kTxFlagStaRate = 1u << 4;
+// Injected frames carry an explicit rate, as iwm_tx_fill_cmd does for
+// multicast and management frames: the monitor station has no LQ table, so
+// IWM_TX_CMD_FLG_STA_RATE left the firmware without a rate to send at.
+// OFDM 6 Mb/s (PLCP 13) on the first valid TX antenna (RATE_MCS_ANT_POS 14).
+inline uint8_t g_tx_ant = 0x1;
+constexpr uint32_t kRate6MPlcp = 13;
+inline uint32_t inject_rate_n_flags() {
+  uint8_t ant = g_tx_ant & 0x7;
+  ant = ant & 1 ? 1 : ant & 2 ? 2 : ant & 4 ? 4 : 1;
+  return kRate6MPlcp | (uint32_t(ant) << 14);
+}
 constexpr uint32_t kTxFlagSeqCtl = 1u << 13;
 
 inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
@@ -175,8 +186,8 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
     for (int b = 0; b < 4; ++b) tx[off + b] = static_cast<uint8_t>(v >> (8 * b));
   };
   w16(0, static_cast<uint16_t>(len));
-  w32(4, kTxFlagStaRate | kTxFlagSeqCtl); // firmware rate table + seq control
-  w32(12, 0);                            // rate_n_flags: 0 with STA_RATE
+  w32(4, kTxFlagSeqCtl);                 // explicit rate, firmware sequence numbers
+  w32(12, inject_rate_n_flags());        // rate_n_flags: OFDM 6M, one antenna
   tx[16] = kMonitorStaId;
   tx[17] = 0;                            // sec_ctl: no encryption
   w32(40, 0xFFFFFFFFu);                 // life_time infinite

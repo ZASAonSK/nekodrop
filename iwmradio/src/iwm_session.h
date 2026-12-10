@@ -206,6 +206,7 @@ class IwmRadioSession {
     {
       char b[64];
       std::snprintf(b, sizeof(b), "antennas: tx=0x%X rx=0x%X", _valid_tx, _valid_rx);
+      cmd::g_tx_ant = static_cast<uint8_t>(_valid_tx);
       L(b);
     }
     const uint8_t ant[4] = {_valid_tx, 0, 0, 0};
@@ -503,7 +504,13 @@ class IwmRadioSession {
         // the 802.11 frame (with FCS: MAC_FILTER_IN_CRC32), le32 rx_pkt_status.
         const uint8_t *pl = rb + off + 8;
         const size_t plen = flen - 4;
-        if (code == REPLY_RX_PHY_CMD && plen >= 60) {
+        if (code == REPLY_TX_CMD && plen >= 4 + 36 + 2) {
+          // iwm_tx_resp (API v3) after the 4-byte rx header; status @36.
+          const uint16_t status = rd16le(pl + 36);
+          ++_tx_resp_total;
+          if ((status & 0xFF) == 0x01 || (status & 0xFF) == 0x02) ++_tx_resp_ok;
+          else { ++_tx_resp_fail; _tx_last_fail = status; }
+        } else if (code == REPLY_RX_PHY_CMD && plen >= 60) {
           _phy_energy = static_cast<uint8_t>(rd32le(pl + 24 + 4) & 0xFF); // non_cfg_phy[1]
           _phy_rate = rd32le(pl + 56);
         } else if (code == REPLY_RX_MPDU_CMD && plen >= 4) {
@@ -570,8 +577,12 @@ class IwmRadioSession {
     }
     _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
     if (!fwload::nic_lock(_access)) { L("tx: nic_lock failed"); return false; }
-    _access.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_tx_queue),
-                    static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
+    // DQA: CBBC for every queue was set once after ALIVE; rewriting the ring
+    // base while the FH may still fetch the previous TFD can reset its read
+    // index. The older non-DQA path keeps setting it here.
+    if (!_dqa)
+      _access.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_tx_queue),
+                      static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
     _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
     fwload::nic_unlock(_access);
     _tx_cur = (_tx_cur + 1) % kRingEntries;
@@ -586,6 +597,12 @@ class IwmRadioSession {
     std::snprintf(b, sizeof(b), "closed=%u finished=%u",
                   rd16le(st), rd16le(st + 4));
     std::string s = std::string("rx-status ") + b;
+    {
+      char t[96];
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X",
+                    _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail);
+      s += t;
+    }
     unsigned counts[256] = {};
     unsigned nonempty = 0;
     for (size_t rb = 0; rb < _rx.rb_count; ++rb) {
@@ -659,6 +676,9 @@ class IwmRadioSession {
   static constexpr size_t kRingEntries = 256;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
   static constexpr uint8_t REPLY_RX_PHY_CMD = 0xC0;
+  static constexpr uint8_t REPLY_TX_CMD = 0x1C;
+  unsigned _tx_resp_total = 0, _tx_resp_ok = 0, _tx_resp_fail = 0;
+  uint16_t _tx_last_fail = 0;
   uint8_t _phy_energy = 0;  // last iwm_rx_phy_info energy_a (-dBm)
   uint32_t _phy_rate = 0;   // last iwm_rx_phy_info rate_n_flags
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
