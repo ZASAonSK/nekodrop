@@ -362,6 +362,31 @@ inline void build_mac_context_cmd(uint8_t out[kMacContextBytes],
   constexpr uint32_t kFilter =
       (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 11) | (1u << 12);
   w32(52, kFilter);
+  // iwl_mvm_mac_ctxt_cmd_common fills these for every MAC type, listener
+  // included (OpenBSD's monitor path leaves them zero). With fifos_mask 0
+  // in every AC the AC 3168's ucode wedged on MAC ADD (watchdog 0x34).
+  // Basic ack rates: CCK 1/2/5.5/11, OFDM 6/12/24.
+  w32(32, 0x0F);
+  w32(36, 0x15);
+  // ac[txf] = {le16 cw_min, le16 cw_max, u8 aifsn, u8 fifos_mask, le16 txop}
+  // at 60 + 8*txf, txf = iwm_ac_to_tx_fifo: BE 1, BK 0, VI 2, VO 3, with the
+  // 802.11 default EDCA set (txop in 32 us units, as edca_txop = txop * 32).
+  struct Ac { uint8_t txf; uint16_t cw_min, cw_max; uint8_t aifsn; uint16_t txop; };
+  static const Ac kAc[4] = {
+      {1, 15, 1023, 3, 0},        // BE
+      {0, 15, 1023, 7, 0},        // BK
+      {2, 7, 15, 2, 94 * 32},     // VI
+      {3, 3, 7, 2, 47 * 32},      // VO
+  };
+  for (const auto &a : kAc) {
+    uint8_t *p = out + 60 + 8 * a.txf;
+    p[0] = static_cast<uint8_t>(a.cw_min); p[1] = static_cast<uint8_t>(a.cw_min >> 8);
+    p[2] = static_cast<uint8_t>(a.cw_max); p[3] = static_cast<uint8_t>(a.cw_max >> 8);
+    p[4] = a.aifsn;
+    p[5] = static_cast<uint8_t>(1u << a.txf);
+    p[6] = static_cast<uint8_t>(a.txop); p[7] = static_cast<uint8_t>(a.txop >> 8);
+  }
+  w32(56, 1); // qos_flags = MAC_QOS_FLG_UPDATE_EDCA
   (void)associated; // monitor path leaves the union zero regardless of assoc
 }
 
