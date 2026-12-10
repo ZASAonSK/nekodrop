@@ -33,8 +33,18 @@
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_device_done{false};
 
-void log_line(const std::string &s) { std::fprintf(stderr, "[iwm-radio] %s\n", s.c_str()); }
+// Same grammar as the other radios ("HH:MM:SS.mmm radio: <text>"): the
+// service matches "ready on channel", "bring-up failed: " and friends after
+// the "radio: " marker, so "[iwm-radio] ..." lines were never recognised.
+void log_line(const std::string &s) {
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  std::fprintf(stderr, "%02u:%02u:%02u.%03u radio: %s\n", t.wHour, t.wMinute, t.wSecond,
+               t.wMilliseconds, s.c_str());
+  std::fflush(stderr);
+}
 
 BOOL WINAPI on_console(DWORD) {
   g_stop = true;
@@ -582,7 +592,14 @@ int main(int argc, char **argv) {
     while (!stopping() && std::fgets(line, sizeof(line), stdin)) {
       if (std::strncmp(line, "quit", 4) == 0) {
         g_stop = true;
-        break;
+        // The main thread may sit in a blocking pipe read and never see
+        // g_stop. Give the device thread time to stop the card (it polls
+        // g_stop), then leave without waiting for the pipe.
+        for (int i = 0; i < 400 && !g_device_done; ++i)
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        log_line("stopped");
+        std::fflush(stderr);
+        std::_Exit(0);
       }
     }
   });
@@ -630,6 +647,7 @@ int main(int argc, char **argv) {
       session = std::move(s);
       ready = true;
       log_line("real hardware: monitor active on channel " + std::to_string(opt.channel));
+      log_line("ready on channel " + std::to_string(opt.channel) + ", waiting for a client");
       uint64_t total_rx = 0;
       auto last_stat = std::chrono::steady_clock::now();
       while (!stopping()) {
@@ -647,6 +665,7 @@ int main(int argc, char **argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
       session->stop();
+      g_device_done = true;
       return;
     }
 
@@ -735,6 +754,7 @@ int main(int argc, char **argv) {
       }
     }
     pipe.drop_client();
+    log_line("client gone");
   }
 
   g_stop = true;

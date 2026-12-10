@@ -489,7 +489,7 @@ class IwmRadioSession {
     while (_rb_cur != hw && guard++ < _rx.rb_count) {
       const size_t b = _rb_cur;
       const uint8_t *rb = _rx.buffers->va + b * kDmaPageBytes;
-      // Each packet: [len_n_flags:4][rx hdr:4][MPDU desc:48][802.11 frame].
+      // Each packet: [len_n_flags:4][rx hdr:4][payload], 0x40-aligned.
       size_t off = 0;
       while (off + 8 <= kDmaPageBytes) {
         const uint32_t lnf = rd32le(rb + off);
@@ -497,23 +497,31 @@ class IwmRadioSession {
         if (lnf == 0 || lnf == 0xFFFFFFFFu || flen < 8 ||
             off + 4 + flen > kDmaPageBytes) break;
         const uint8_t code = rb[off + 4];
-        if (code == REPLY_RX_MPDU_CMD && flen > 8 + kMpduDescBytes) {
-          const uint8_t *desc = rb + off + 8;
-          const uint16_t mpdu_len = rd16le(desc);
-          const uint16_t dstatus = rd16le(desc + 12); // iwm_rx_mpdu_desc.status
-          constexpr uint16_t kCrcOk = 0x01, kOverrunOk = 0x02;
-          if (mpdu_len && (dstatus & (kCrcOk | kOverrunOk)) == (kCrcOk | kOverrunOk) &&
-              off + 8 + kMpduDescBytes + mpdu_len <= kDmaPageBytes) {
-            MonFrame f;
-            f.data = desc + kMpduDescBytes;
-            f.len = mpdu_len;
-            f.channel = _channel;
-            f.status = dstatus;
-            // v1 begins at desc+20: rate_n_flags @ +8, energy_a @ +12.
-            f.rate_n_flags = rd32le(desc + 28);
-            f.dbm = static_cast<int8_t>(-100 + (desc[32] & 0x7F));
-            cb(f);
-            ++delivered;
+        // 7000 family (no multi-queue RX), as iwm_rx_rx_phy_cmd/iwm_rx_mpdu:
+        // REPLY_RX_PHY_CMD (0xC0) carries iwm_rx_phy_info for the next MPDU;
+        // REPLY_RX_MPDU_CMD (0xC1) is {le16 byte_count, le16 reserved},
+        // the 802.11 frame (with FCS: MAC_FILTER_IN_CRC32), le32 rx_pkt_status.
+        const uint8_t *pl = rb + off + 8;
+        const size_t plen = flen - 4;
+        if (code == REPLY_RX_PHY_CMD && plen >= 60) {
+          _phy_energy = static_cast<uint8_t>(rd32le(pl + 24 + 4) & 0xFF); // non_cfg_phy[1]
+          _phy_rate = rd32le(pl + 56);
+        } else if (code == REPLY_RX_MPDU_CMD && plen >= 4) {
+          const uint16_t mpdu_len = rd16le(pl);
+          if (mpdu_len >= 10 && 4u + mpdu_len + 4u <= plen) {
+            const uint32_t pkt_status = rd32le(pl + 4 + mpdu_len);
+            constexpr uint32_t kCrcOk = 0x01, kOverrunOk = 0x02;
+            if ((pkt_status & (kCrcOk | kOverrunOk)) == (kCrcOk | kOverrunOk)) {
+              MonFrame f;
+              f.data = pl + 4;
+              f.len = mpdu_len >= 14 ? mpdu_len - 4u : mpdu_len; // drop the FCS
+              f.channel = _channel;
+              f.status = static_cast<uint16_t>(pkt_status);
+              f.rate_n_flags = _phy_rate;
+              f.dbm = static_cast<int8_t>(_phy_energy ? -static_cast<int>(_phy_energy) : -100);
+              cb(f);
+              ++delivered;
+            }
           }
         }
         off += (4 + static_cast<size_t>(flen) + 0x3F) & ~size_t(0x3F); // FH_RSCSR_FRAME_ALIGN
@@ -650,6 +658,9 @@ class IwmRadioSession {
   // TFDs 32..255 from past the end of the ring.
   static constexpr size_t kRingEntries = 256;
   static constexpr uint8_t REPLY_RX_MPDU_CMD = 0xC1;
+  static constexpr uint8_t REPLY_RX_PHY_CMD = 0xC0;
+  uint8_t _phy_energy = 0;  // last iwm_rx_phy_info energy_a (-dBm)
+  uint32_t _phy_rate = 0;   // last iwm_rx_phy_info rate_n_flags
   static constexpr size_t kMpduDescBytes = 48; // iwm_rx_mpdu_desc incl. v1
   static const uint8_t kDefaultAddr[6];
 
