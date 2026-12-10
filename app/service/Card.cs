@@ -222,45 +222,6 @@ public static class Card
     /// the vendor device makes Windows reload the firmware and DMA from a clean
     /// state, which is what an uninstall/reboot does.
     /// </summary>
-    /// <summary>
-    /// Restarts the Intel Bluetooth USB function (VID 8087) of a combo card.
-    /// </summary>
-    public static void RestartIntelBluetooth(Action<string> say)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "pnputil.exe"))
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add("/enum-devices");
-            psi.ArgumentList.Add("/class");
-            psi.ArgumentList.Add("Bluetooth");
-            psi.ArgumentList.Add("/connected");
-            string ids;
-            using (var p = Process.Start(psi))
-            {
-                if (p is null) return;
-                ids = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(10000);
-            }
-            foreach (var line in ids.Split('\n'))
-            {
-                var at = line.IndexOf(@"USB\VID_8087&", StringComparison.OrdinalIgnoreCase);
-                if (at < 0) continue;
-                var id = line[at..].Trim();
-                say($"Bluetooth: restarting {id} so it advertises again");
-                Restart(id);
-                return;
-            }
-            say("Bluetooth: no Intel Bluetooth device to restart");
-        }
-        catch (Exception e) { say("Bluetooth: restart failed: " + e.Message); }
-    }
-
     public static bool Restart(string instanceId)
     {
         try
