@@ -545,8 +545,11 @@ class IwmRadioSession {
             // Software resend (as the iwx radio): the peer was likely off
             // channel; a lost frame stalls the TCP stream far longer.
             PendingTx p = std::move(_tx_copy[ridx]);
-            if (p.tries < kMaxSends && _last_tx_resp - p.t0 < std::chrono::milliseconds(400)) {
+            if (p.tries < _max_sends && _last_tx_resp - p.t0 < std::chrono::milliseconds(400)) {
               p.bytes[1] |= 0x08; // retry
+              // Back off: an immediate resend lands while the peer is
+              // still off channel (iwx: awdl::resend_backoff_us).
+              p.not_before = _last_tx_resp + std::chrono::milliseconds(2 * p.tries);
               ++_tx_resent;
               std::lock_guard<std::mutex> g(_txq_mutex);
               _txq.push_front(std::move(p));
@@ -599,6 +602,13 @@ class IwmRadioSession {
   bool open() const { return _open; }
 
   // Inject one raw 802.11 frame (no radiotap, no FCS) through monitor queue 15.
+  // Unicast data rate (rate_n_flags without antenna; 0 = OFDM 6M) and how
+  // many times a frame is sent in all (1 = no software resend).
+  void set_data_rate(uint32_t rate, unsigned sends) {
+    _data_rate = rate;
+    _max_sends = sends ? sends : 1;
+  }
+
   // Queue a frame for TX (any thread); pump_tx() sends it.
   void queue_tx(const uint8_t *frame, size_t len) {
     if (!frame || !len) return;
@@ -630,6 +640,7 @@ class IwmRadioSession {
       {
         std::lock_guard<std::mutex> g(_txq_mutex);
         if (_txq.empty()) break;
+        if (_txq.front().not_before > std::chrono::steady_clock::now()) break;
         p = std::move(_txq.front());
         _txq.pop_front();
       }
@@ -673,10 +684,11 @@ class IwmRadioSession {
     // The 0xEDC/0x1036 asserts came with unbounded fire-and-forget TX
     // (command pages reused while in flight, see pump_tx). Ladder kept to
     // 20 MHz rates (24M, HT MCS 4/5/7) and 3 retries; pump_tx resends.
-    constexpr bool kUseRateLadder = true;
-    const bool ucast_data = kUseRateLadder &&
-                            len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
-    const uint32_t rate = ucast_data ? cmd::ladder_rate_n_flags(_ladder.step) : 0;
+    // At 24M nearly no unicast data was ACKed on the AC 3168, so the rate
+    // is set at run time (set_data_rate, from a file the radio watches):
+    // 0 = OFDM 6M, otherwise a rate_n_flags value without antenna bits.
+    const bool ucast_data = len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
+    const uint32_t rate = ucast_data && _data_rate ? (_data_rate | cmd::tx_ant_bits()) : 0;
     _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
                          idx, frame, len, slot_pa, scratch_pa, pc, error,
@@ -758,9 +770,9 @@ class IwmRadioSession {
     std::string s = std::string("rx-status ") + b;
     {
       char t[192];
-      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate-step=%u",
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate=0x%X sends=%u",
                     _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _tx_resent, _tx_gave_up,
-                    _tx_resp_lost, _ladder.step);
+                    _tx_resp_lost, _data_rate, _max_sends);
       s += t;
     }
     unsigned counts[256] = {};
@@ -1108,9 +1120,11 @@ class IwmRadioSession {
     std::vector<uint8_t> bytes;
     std::chrono::steady_clock::time_point t0;
     unsigned tries = 0;
+    std::chrono::steady_clock::time_point not_before{};
   };
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
-  static constexpr unsigned kMaxSends = 6;
+  unsigned _max_sends = 6;
+  uint32_t _data_rate = 0;
   std::mutex _txq_mutex;
   std::deque<PendingTx> _txq;
   PendingTx _tx_copy[256];

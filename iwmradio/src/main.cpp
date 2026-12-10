@@ -723,6 +723,31 @@ int main(int argc, char **argv) {
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_stat).count() >= 2) {
           log_line(session->rx_stats());
           session->check_fw_error();
+          // Test knob: C:/ProgramData/nekodrop/iwm-rate.txt = "<rate> <sends>",
+          // rate 6|9|12|18|24|36|48|54 (OFDM Mb/s) or mcs0..mcs7 (HT20).
+          static std::string rate_said;
+          if (FILE *rf = std::fopen("C:/ProgramData/nekodrop/iwm-rate.txt", "r")) {
+            char rb[32] = {}, sb[16] = {};
+            const int got = std::fscanf(rf, "%31s %15s", rb, sb);
+            std::fclose(rf);
+            const std::string r = got >= 1 ? rb : "6";
+            const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 6u;
+            static const struct { const char *n; uint32_t v; } kOfdm[] = {
+                {"6", 0}, {"9", 15}, {"12", 5}, {"18", 7}, {"24", 9}, {"36", 11}, {"48", 1}, {"54", 3}};
+            uint32_t v = 0;
+            bool known = false;
+            for (const auto &o : kOfdm) if (r == o.n) { v = o.v; known = true; }
+            if (!known && r.size() == 4 && r.compare(0, 3, "mcs") == 0 && r[3] >= '0' && r[3] <= '7') {
+              v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
+              known = true;
+            }
+            const std::string said = r + " " + std::to_string(sends);
+            if (known && said != rate_said) {
+              rate_said = said;
+              session->set_data_rate(v, sends);
+              log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)");
+            }
+          }
           last_stat = now;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
