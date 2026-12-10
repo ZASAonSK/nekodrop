@@ -604,6 +604,22 @@ class IwmRadioSession {
     return true;
   }
 
+  // Called from the RX loop: once the ucode asserts (SW_ERR/HW_ERR), log
+  // its error table a single time so a TX-path crash names itself.
+  bool check_fw_error() {
+    if (_fw_error_logged || !_open) return _fw_error_logged;
+    const uint32_t csr_int = _access.read32(regs::CSR_INT);
+    if (csr_int == 0xFFFFFFFFu ||
+        (csr_int & (regs::CSR_INT_BIT_SW_ERR | regs::CSR_INT_BIT_HW_ERR))) {
+      _fw_error_logged = true;
+      char b[96];
+      std::snprintf(b, sizeof(b), "firmware error while running (CSR_INT=0x%08X, tx injected %zu)",
+                    csr_int, _tx_count);
+      L(b);
+      dump_fw_error();
+    }
+    return _fw_error_logged;
+  }
   // Diagnostic summary of the RX ring: status word + per-code packet counts.
   std::string rx_stats() const {
     if (!_rx.status || !_rx.buffers) return "rx: no ring";
@@ -842,22 +858,6 @@ class IwmRadioSession {
 
   static void sleep_us_ms(unsigned ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-  }
-  // Called from the RX loop: once the ucode asserts (SW_ERR/HW_ERR), log
-  // its error table a single time so a TX-path crash names itself.
-  bool check_fw_error() {
-    if (_fw_error_logged || !_open) return _fw_error_logged;
-    const uint32_t csr_int = _access.read32(regs::CSR_INT);
-    if (csr_int == 0xFFFFFFFFu ||
-        (csr_int & (regs::CSR_INT_BIT_SW_ERR | regs::CSR_INT_BIT_HW_ERR))) {
-      _fw_error_logged = true;
-      char b[96];
-      std::snprintf(b, sizeof(b), "firmware error while running (CSR_INT=0x%08X, tx injected %zu)",
-                    csr_int, _tx_count);
-      L(b);
-      dump_fw_error();
-    }
-    return _fw_error_logged;
   }
   void dump_fw_error() {
     char b[64];
