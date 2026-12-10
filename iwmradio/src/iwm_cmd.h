@@ -544,12 +544,11 @@ inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
 constexpr size_t kBtConfigBytes = 8;
 inline void build_bt_config_cmd(uint8_t out[kBtConfigBytes]) {
   std::memset(out, 0, kBtConfigBytes);
-  // iwl_mvm_send_bt_init_conf: mode BT_COEX_NW (1), modules SYNC2SCO |
-  // HIGH_BAND_RET. OpenBSD's BT_COEX_WIFI (3) gave Wi-Fi the shared antenna
-  // for good: the combo card's Bluetooth stopped advertising ("Waiting")
-  // until the BT adapter was restarted, so the PC could not wake iPhones.
-  out[0] = 0x01;
-  out[4] = (1u << 2) | (1u << 4);
+  // iwm_send_bt_init_conf: mode IWM_BT_COEX_WIFI (3), modules HIGH_BAND_RET.
+  // Linux's BT_COEX_NW (1) did not bring back the combo card's Bluetooth
+  // advertising and the ucode asserted 0xEDC mid-transfer with it.
+  out[0] = 0x03;
+  out[4] = 1u << 4;
 }
 
 // struct iwm_phy_cfg_cmd, 12 bytes (IWM_PHY_CONFIGURATION_CMD 0x6a).

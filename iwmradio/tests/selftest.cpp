@@ -584,8 +584,8 @@ int main() {
   {
     uint8_t bt[iwm::cmd::kBtConfigBytes] = {};
     iwm::cmd::build_bt_config_cmd(bt);
-    check(bt[0] == 1 && bt[4] == ((1u << 2) | (1u << 4)),
-          "cmd: BT_CONFIG uses NW mode + SYNC2SCO + HIGH_BAND_RET (iwl_mvm_send_bt_init_conf)");
+    check(bt[0] == 3 && bt[4] == (1u << 4),
+          "cmd: BT_CONFIG uses WIFI mode + HIGH_BAND_RET (iwm_send_bt_init_conf)");
     uint8_t pc[iwm::cmd::kPhyConfigBytes] = {};
     iwm::cmd::build_phy_cfg_cmd(pc, 0x00330018, 0x008c15fb, 0);
     check(pc[0] == 0x18,
