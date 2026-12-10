@@ -664,6 +664,11 @@ int main() {
     const uint16_t hi = tfd[tfd_off + 5];
     check(tfd[tfd_off + 2] == 0x10 && hi == ((20 << 4) >> 8),
           "cmd: TX TFD TB0 carries first 20 bytes");
+    // TB1 must follow TB0 6 bytes later (packed iwm_tfd_tb), at slot+20.
+    const size_t tb1 = tfd_off + 6;
+    check(tfd[7 * iwm::dma::kTfdBytes + 3] == 2 &&
+              tfd[tb1] == 0x14 && tfd[tb1 + 1] == 0x00 && tfd[tb1 + 2] == 0x10,
+          "cmd: TX TFD TB1 packed 6 bytes after TB0");
   }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");

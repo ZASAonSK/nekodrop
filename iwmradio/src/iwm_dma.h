@@ -40,9 +40,14 @@ struct TfdTb {
 
 // A TFD is 128 bytes: 3 reserved + num_tbs + 20*6 (tbs) + 4 pad.
 // The first TB is reserved for the device and num_tbs counts real TBs.
+// TBs are packed 6 bytes apart on the wire; sizeof(TfdTb) is 8 (padding),
+// which put TB1/TB2 2 and 4 bytes off and made the FH DMA fault (HW_ERR)
+// on the first multi-TB TFD (every injected frame; commands use one TB).
 constexpr size_t kTfdBytes = 128;
 constexpr size_t kTfdTbOff = 4;                 // after reserved[3] + num_tbs
-constexpr size_t kTfdPadOff = kTfdTbOff + regs::NUM_OF_TBS * sizeof(TfdTb); // 124
+constexpr size_t kTfdTbBytes = 6;               // packed iwm_tfd_tb
+constexpr size_t kTfdPadOff = kTfdTbOff + regs::NUM_OF_TBS * kTfdTbBytes; // 124
+static_assert(kTfdPadOff == 124, "iwm_tfd layout");
 
 struct Tfd {
   uint8_t num_tbs = 0;
@@ -56,7 +61,7 @@ struct Tfd {
     const size_t n = tbs.size() < regs::NUM_OF_TBS ? tbs.size() : regs::NUM_OF_TBS;
     for (size_t i = 0; i < n; ++i) {
       const TfdTb &tb = tbs[i];
-      uint8_t *p = out + kTfdTbOff + i * sizeof(TfdTb);
+      uint8_t *p = out + kTfdTbOff + i * kTfdTbBytes;
       for (int b = 0; b < 4; ++b) p[b] = static_cast<uint8_t>(tb.lo >> (8 * b));
       p[4] = static_cast<uint8_t>(tb.hi_n_len & 0xFF);
       p[5] = static_cast<uint8_t>(tb.hi_n_len >> 8);
