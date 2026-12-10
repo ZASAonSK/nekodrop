@@ -578,6 +578,8 @@ int main(int argc, char **argv) {
   std::deque<std::vector<uint8_t>> rx_queue;
   uint8_t peer_seq[16] = {};
   unsigned peer5g = 0;
+  std::string peer_cc, peer_cc_said;
+  unsigned peer_cc_seen = 0;
   auto enqueue_rx = [&](const iwm::MonFrame &f) {
     if (f.len == 0 || f.len > RADIO_LINK_MAX_PAYLOAD) return;
     // Like the other radios: follow the phone's 5 GHz AWDL channel. The
@@ -590,6 +592,18 @@ int main(int argc, char **argv) {
         if (ch && ch != peer5g) {
           peer5g = ch;
           log_line("event: peer-channel " + std::to_string(ch));
+        }
+      }
+      // The phone's country (TLV 12): after 3 matching frames tell the
+      // service, which passes it back as --country for MCC_UPDATE.
+      char cc[3];
+      if (awdl::peer_country(f.data, f.len, cc)) {
+        const std::string c(cc, 2);
+        peer_cc_seen = (c == peer_cc) ? peer_cc_seen + 1 : 1;
+        peer_cc = c;
+        if (peer_cc_seen >= 3 && c != peer_cc_said) {
+          peer_cc_said = c;
+          log_line("event: peer-country " + c);
         }
       }
     }
