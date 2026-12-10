@@ -617,6 +617,26 @@ class IwmRadioSession {
     return true;
   }
 
+  // awdld's AWDL address (RADIO_LINK_SET_ADDRESS): put it on the listener
+  // MAC (MAC_CONTEXT MODIFY, as IwxDevice::set_address) so the firmware
+  // ACKs unicast frames sent to it, and on the multicast filter.
+  bool set_address(const uint8_t a[6]) {
+    if (!_open || !_cmd) return false;
+    std::string error;
+    std::vector<uint8_t> mac(cmd::kMacContextBytes, 0);
+    cmd::build_mac_context_cmd(mac.data(), a, 2 /* MODIFY */, false, _mac_type);
+    if (!send_checked(cmd::kMacContextCmd, mac.data(), mac.size(),
+                      "MAC_CONTEXT MODIFY (AWDL address)", error, true)) return false;
+    uint8_t mcast[cmd::kMcastFilterBytes] = {};
+    cmd::build_mcast_filter_cmd(mcast, a);
+    send_checked(cmd::kMcastFilterCmd, mcast, sizeof(mcast), "MCAST_FILTER", error);
+    char b[64];
+    std::snprintf(b, sizeof(b), "address %02x:%02x:%02x:%02x:%02x:%02x on the listener MAC",
+                  a[0], a[1], a[2], a[3], a[4], a[5]);
+    L(b);
+    return true;
+  }
+
   // Called from the RX loop: once the ucode asserts (SW_ERR/HW_ERR), log
   // its error table a single time so a TX-path crash names itself.
   bool check_fw_error() {

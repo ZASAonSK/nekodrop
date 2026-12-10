@@ -570,6 +570,9 @@ int main(int argc, char **argv) {
   // next poll) into this queue, fully radiotap-framed, then drained by the
   // main loop into pipe.queue_rx(). Scaffold builds leave it null.
   std::unique_ptr<iwm::IwmRadioSession> session;
+  std::mutex addr_mutex;
+  uint8_t pending_addr[6] = {};
+  bool addr_pending = false;
   std::mutex rxq_mutex;
   std::deque<std::vector<uint8_t>> rx_queue;
   auto enqueue_rx = [&](const iwm::MonFrame &f) {
@@ -652,6 +655,15 @@ int main(int argc, char **argv) {
       auto last_stat = std::chrono::steady_clock::now();
       std::vector<uint8_t> shm_tx;
       while (!stopping()) {
+        {
+          uint8_t a[6];
+          bool have = false;
+          {
+            std::lock_guard<std::mutex> l(addr_mutex);
+            if (addr_pending) { std::memcpy(a, pending_addr, 6); addr_pending = false; have = true; }
+          }
+          if (have && !session->set_address(a)) log_line("could not set the AWDL address");
+        }
         // awdld sends TX through the shared-memory ring once HELLO advertised
         // it (shm_cap_flag), not as RADIO_LINK_TX pipe messages: drain it
         // here, on the thread that owns the session.
@@ -765,7 +777,16 @@ int main(int argc, char **argv) {
         if (payload.size() >= 1) dev.set_channel(payload[0], opt.width);
         break;
       case RADIO_LINK_SET_ADDRESS:
-        if (payload.size() >= 6) dev.set_address(payload.data());
+        if (payload.size() >= 6) {
+          if (session) {
+            // The device thread owns the command channel; hand it over.
+            std::lock_guard<std::mutex> l(addr_mutex);
+            std::memcpy(pending_addr, payload.data(), 6);
+            addr_pending = true;
+          } else {
+            dev.set_address(payload.data());
+          }
+        }
         break;
       default:
         break;
