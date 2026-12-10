@@ -582,6 +582,28 @@ int main(int argc, char **argv) {
   unsigned peer_cc_seen = 0;
   auto enqueue_rx = [&](const iwm::MonFrame &f) {
     if (f.len == 0 || f.len > RADIO_LINK_MAX_PAYLOAD) return;
+    // Diagnostics: Block Ack traffic (ADDBA/DELBA actions, BAR, BA) and the
+    // first QoS data frames from a peer, with their QoS control.
+    {
+      static unsigned ba_logged = 0, qos_logged = 0;
+      const uint8_t fc0 = f.data[0];
+      const bool ba_action = fc0 == 0xD0 && f.len >= 26 && f.data[24] == 3;
+      if ((ba_action || fc0 == 0x84 || fc0 == 0x94) && ba_logged < 12) {
+        ++ba_logged;
+        char h[200];
+        int n = std::snprintf(h, sizeof(h), "diag: rx %s len=%zu:",
+                              ba_action ? "BA action" : fc0 == 0x84 ? "BAR" : "BA", f.len);
+        for (size_t i = 0; i < f.len && i < 40 && n < 190; ++i) n += std::snprintf(h + n, sizeof(h) - n, " %02X", f.data[i]);
+        log_line(h);
+      }
+      if (fc0 == 0x88 && f.len >= 26 && !(f.data[4] & 1) && qos_logged < 4) {
+        ++qos_logged;
+        char h[96];
+        std::snprintf(h, sizeof(h), "diag: rx QoS data len=%zu qos=%02X%02X fc=%02X%02X", f.len, f.data[25],
+                      f.data[24], f.data[0], f.data[1]);
+        log_line(h);
+      }
+    }
     // Like the other radios: follow the phone's 5 GHz AWDL channel. The
     // service relaunches the radio there when the link is idle.
     if (awdl::is_awdl_action(f.data, f.len)) {
@@ -727,9 +749,10 @@ int main(int argc, char **argv) {
           // rate 6|9|12|18|24|36|48|54 (OFDM Mb/s) or mcs0..mcs7 (HT20).
           static std::string rate_said;
           if (FILE *rf = std::fopen("C:/ProgramData/nekodrop/iwm-rate.txt", "r")) {
-            char rb[32] = {}, sb[16] = {}, ab[8] = {};
-            const int got = std::fscanf(rf, "%31s %15s %7s", rb, sb, ab);
+            char rb[32] = {}, sb[16] = {}, ab[8] = {}, qb[8] = {};
+            const int got = std::fscanf(rf, "%31s %15s %7s %7s", rb, sb, ab, qb);
             const bool ack = got < 3 || ab[0] != '0';
+            const bool qn = got >= 4 && qb[0] == '1';
             std::fclose(rf);
             const std::string r = got >= 1 ? rb : "6";
             const unsigned sends = got >= 2 ? static_cast<unsigned>(std::atoi(sb)) : 120u;
@@ -742,12 +765,12 @@ int main(int argc, char **argv) {
               v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
               known = true;
             }
-            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack");
+            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack") + (qn ? " qn" : "");
             if (known && said != rate_said) {
               rate_said = said;
-              session->set_data_rate(v, sends, ack);
+              session->set_data_rate(v, sends, ack, qn);
               log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)" +
-                       (ack ? "" : ", no ACK"));
+                       (ack ? "" : ", no ACK") + (qn ? ", QoS normal ACK" : ""));
             }
           }
           last_stat = now;

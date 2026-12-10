@@ -536,6 +536,14 @@ class IwmRadioSession {
           const uint16_t status = rd16le(pl + 36);
           const bool ok = (status & 0xFF) == 0x01 || (status & 0xFF) == 0x02;
           ++_tx_resp_total;
+          if (_tx_copy[rb[off + 6]].bytes.size() >= 24 && _tx_resp_logged < 12) {
+            ++_tx_resp_logged;
+            char h[160];
+            std::snprintf(h, sizeof(h),
+                          "diag: tx-resp status=0x%04X frames=%u rts_fail=%u data_fail=%u rate=0x%08X ra_tid=0x%02X fc=0x%04X",
+                          status, pl[0], pl[2], pl[3], rd32le(pl + 4), pl[33], rd16le(pl + 34));
+            L(h);
+          }
           if (ok) ++_tx_resp_ok;
           else { ++_tx_resp_fail; _tx_last_fail = status; }
           // Rate ladder: first-attempt outcome, and a give-up when every
@@ -611,7 +619,8 @@ class IwmRadioSession {
   // unicast frame ended 0x83 although the peer got it), so retries only
   // burned airtime. Without ACK each frame is sent `sends` times, back to
   // back; the receiver drops the duplicates (same sequence, retry bit).
-  void set_data_rate(uint32_t rate, unsigned sends, bool ack) {
+  void set_data_rate(uint32_t rate, unsigned sends, bool ack, bool qos_normal_ack = false) {
+    _qos_normal_ack = qos_normal_ack;
     _data_rate = rate;
     _max_sends = sends ? sends : 1;
     _data_ack = ack;
@@ -656,11 +665,22 @@ class IwmRadioSession {
         _txq.erase(it);
       }
       if (inflight == 0) _last_tx_resp = std::chrono::steady_clock::now();
+      // Knob: QoS data asks for a normal ACK (QoS control ack policy 00);
+      // a Block Ack policy without an agreement gets no ACK we can match.
+      if (_qos_normal_ack && p.bytes.size() >= 26 && p.bytes[0] == 0x88 && !(p.bytes[4] & 1))
+        p.bytes[24] &= static_cast<uint8_t>(~0x60);
       const uint8_t idx = static_cast<uint8_t>(_tx_cur);
       if (!inject(p.bytes.data(), p.bytes.size())) continue;
       ++sent;
       const auto &f = p.bytes;
       if (f.size() >= 24 && (f[0] & 0x0C) == 0x08 && !(f[4] & 0x01)) {
+        if (p.tries == 0 && _tx_data_logged < 6) {
+          ++_tx_data_logged;
+          std::string h = "diag: tx data len=" + std::to_string(f.size()) + ":";
+          char x[4];
+          for (size_t i = 0; i < f.size() && i < 40; ++i) { std::snprintf(x, sizeof(x), " %02X", f[i]); h += x; }
+          L(h);
+        }
         ++p.tries;
         if (!_data_ack) {
           if (p.tries < _max_sends) {
@@ -1146,6 +1166,8 @@ class IwmRadioSession {
   unsigned _max_sends = awdl::kResendMaxAttempts;
   uint32_t _data_rate = 0;
   bool _data_ack = true;
+  bool _qos_normal_ack = false;
+  unsigned _tx_resp_logged = 0, _tx_data_logged = 0;
   std::mutex _txq_mutex;
   std::deque<PendingTx> _txq;
   PendingTx _tx_copy[256];
