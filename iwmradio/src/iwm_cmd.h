@@ -208,7 +208,15 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   w16(0, static_cast<uint16_t>(len));
   // As iwm_tx: BT_DIS always, ACK for unicast receivers, SEQ_CTL so the
   // firmware numbers the frames, MH_PAD + OFFLD_PAD when padded.
-  uint32_t flags = kTxFlagSeqCtl | (1u << 12) /* BT_DIS */;
+  const uint8_t ftype = (len >= 1) ? (frame[0] & 0x0C) : 0;
+  const bool qos_data = ftype == 0x08 && (frame[0] & 0x80) && len >= 26;
+  // iwl_mvm_set_tx_cmd: QoS data uses its own TID and keeps its sequence
+  // number; other data is TID_NON_QOS (0); management is MAX_TID_COUNT (8).
+  uint8_t tid = 8;
+  if (qos_data) tid = frame[24] & 0x0F;
+  else if (ftype == 0x08) tid = 0;
+  uint32_t flags = (1u << 12) /* BT_DIS */;
+  if (!qos_data) flags |= kTxFlagSeqCtl;
   if (len >= 10 && !(frame[4] & 0x01) && (frame[0] & 0x0C) != 0x04)
     flags |= 1u << 3;                     // ACK
   if (pad) { flags |= 1u << 20; w16(2, 1u << 13); }
@@ -217,12 +225,17 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   tx[16] = kMonitorStaId;
   tx[17] = 0;                            // sec_ctl: no encryption
   w32(40, 0xFFFFFFFFu);                 // life_time infinite
-  w32(44, static_cast<uint32_t>(scratch_pa & 0xFFFFFFFFu));
-  tx[48] = static_cast<uint8_t>(scratch_pa >> 32);
+  // dram_lsb_ptr: the scratch field inside this very TX command, as
+  // iwl_trans_pcie_tx / iwm_tx do (cmd header + offsetof(tx_cmd, scratch)).
+  (void)scratch_pa;
+  const uint64_t scratch_in_cmd = slot_pa + kCmdHeaderBytes + 8;
+  w32(44, static_cast<uint32_t>(scratch_in_cmd & 0xFFFFFFFFu));
+  tx[48] = static_cast<uint8_t>(scratch_in_cmd >> 32);
   tx[49] = 3;                            // rts_retry_limit
   tx[50] = 3;                            // data_retry_limit
-  tx[51] = 8;                            // tid_tspec = IWM_MAX_TID_COUNT
-  if ((frame[0] & 0x0C) == 0x00) w16(52, 2); // pm_frame_timeout for management
+  tx[51] = tid;                          // tid_tspec
+  // pm_frame_timeout: PM_FRAME_MGMT (2) for management except action (0).
+  if (ftype == 0x00 && (frame[0] & 0xF0) != 0xD0) w16(52, 2);
   std::memcpy(tx + kTxCmdBytes, frame, hdrlen);
   std::memcpy(tx + kTxCmdBytes + hdrlen + pad, frame + hdrlen, len - hdrlen);
 
