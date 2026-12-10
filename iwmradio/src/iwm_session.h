@@ -203,6 +203,7 @@ class IwmRadioSession {
 
     // iwm_run_init_mvm_ucode: BT config -> SF off -> TX antennas -> PHY config.
     const bool sta_type_api = (_image.api_flags & kUcodeApiStaType) != 0;
+    _sta_type_api = sta_type_api;
     // Valid antennas come from the firmware's PHY_SKU (FW_PHY_CFG_TX_CHAIN /
     // RX_CHAIN, bits 16-19 / 20-23), as iwm_fw_valid_tx_ant() does. The 3165
     // is 2x2 (0x3); the AC 3168 is 1x1 (0x1) and must not be told about B.
@@ -536,7 +537,8 @@ class IwmRadioSession {
           const uint16_t status = rd16le(pl + 36);
           const bool ok = (status & 0xFF) == 0x01 || (status & 0xFF) == 0x02;
           ++_tx_resp_total;
-          if (_tx_copy[rb[off + 6]].bytes.size() >= 24 && _tx_resp_logged < 12) {
+          if (((rb[off + 7] & 0x1F) == kPeerQueue ? _peer_copy : _tx_copy)[rb[off + 6]].bytes.size() >= 24 &&
+              _tx_resp_logged < 12) {
             ++_tx_resp_logged;
             char h[160];
             std::snprintf(h, sizeof(h),
@@ -549,11 +551,14 @@ class IwmRadioSession {
           // Rate ladder: first-attempt outcome, and a give-up when every
           // retry failed (iwx radio_main). pl[3] = failure_frame (retries).
           const uint8_t ridx = rb[off + 6];
+          const bool rpeer = (rb[off + 7] & 0x1F) == kPeerQueue;
+          PendingTx *copies = rpeer ? _peer_copy : _tx_copy;
+          bool *ucasts = rpeer ? _peer_ucast : _tx_ucast;
           _last_tx_resp = std::chrono::steady_clock::now();
-          if (!ok && !_tx_copy[ridx].bytes.empty()) {
+          if (!ok && !copies[ridx].bytes.empty()) {
             // Software resend (as the iwx radio): the peer was likely off
             // channel; a lost frame stalls the TCP stream far longer.
-            PendingTx p = std::move(_tx_copy[ridx]);
+            PendingTx p = std::move(copies[ridx]);
             // An AWDL peer is on our channel only in its availability
             // windows: keep resending until it is back (iwx: up to 120 sends
             // in 600 ms, awdl::resend_backoff_us).
@@ -568,9 +573,9 @@ class IwmRadioSession {
               ++_tx_gave_up;
             }
           }
-          _tx_copy[ridx].bytes.clear();
-          if (_tx_ucast[ridx]) {
-            _tx_ucast[ridx] = false;
+          copies[ridx].bytes.clear();
+          if (ucasts[ridx]) {
+            ucasts[ridx] = false;
             // First-try success climbs, a failure after all retries counts
             // against the step (four in a row step down), as RateLadder.
             _ladder.note(ok && pl[3] == 0, false /* 20 MHz rates only */);
@@ -620,7 +625,9 @@ class IwmRadioSession {
   // unicast frame ended 0x83 although the peer got it), so retries only
   // burned airtime. Without ACK each frame is sent `sends` times, back to
   // back; the receiver drops the duplicates (same sequence, retry bit).
-  void set_data_rate(uint32_t rate, unsigned sends, bool ack, bool qos_normal_ack = false) {
+  void set_data_rate(uint32_t rate, unsigned sends, bool ack, bool qos_normal_ack = false,
+                     bool peer_station = false) {
+    _peer_mode = peer_station;
     _qos_normal_ack = qos_normal_ack;
     _data_rate = rate;
     _max_sends = sends ? sends : 1;
@@ -670,8 +677,15 @@ class IwmRadioSession {
       // a Block Ack policy without an agreement gets no ACK we can match.
       if (_qos_normal_ack && p.bytes.size() >= 26 && p.bytes[0] == 0x88 && !(p.bytes[4] & 1))
         p.bytes[24] &= static_cast<uint8_t>(~0x60);
-      const uint8_t idx = static_cast<uint8_t>(_tx_cur);
-      if (!inject(p.bytes.data(), p.bytes.size())) continue;
+      // Knob: unicast data to the peer through its own firmware station and
+      // queue (Linux sends to a peer from a LINK station on that station's
+      // DQA queue), so the ucode expects and matches its ACK.
+      const bool to_peer = _peer_mode && !_peer_failed && p.bytes.size() >= 24 &&
+                           (p.bytes[0] & 0x0C) == 0x08 && !(p.bytes[4] & 0x01) &&
+                           (_peer_ready ? std::memcmp(p.bytes.data() + 4, _peer_addr, 6) == 0
+                                        : add_peer(p.bytes.data() + 4));
+      const uint8_t idx = static_cast<uint8_t>(to_peer ? _peer_cur : _tx_cur);
+      if (!inject(p.bytes.data(), p.bytes.size(), to_peer)) continue;
       ++sent;
       const auto &f = p.bytes;
       if (f.size() >= 24 && (f[0] & 0x0C) == 0x08 && !(f[4] & 0x01)) {
@@ -691,22 +705,24 @@ class IwmRadioSession {
             _txq.push_front(std::move(p));
           }
         } else {
-          _tx_copy[idx] = std::move(p);
+          (to_peer ? _peer_copy : _tx_copy)[idx] = std::move(p);
         }
       }
     }
     return sent;
   }
 
-  bool inject(const uint8_t *frame, size_t len) {
+  bool inject(const uint8_t *frame, size_t len, bool to_peer = false) {
     if (!_open || !_cmd || !frame || !len) return false;
-    const DmaSegment *ring_seg = seg("tx-ring");
-    const DmaSegment *slot_seg = seg("tx-slots");
-    const DmaSegment *scratch_seg = seg("tx-scratch");
+    const DmaSegment *ring_seg = seg(to_peer ? "peer-ring" : "tx-ring");
+    const DmaSegment *slot_seg = seg(to_peer ? "peer-slots" : "tx-slots");
+    const DmaSegment *scratch_seg = seg(to_peer ? "peer-scratch" : "tx-scratch");
+    size_t &cur = to_peer ? _peer_cur : _tx_cur;
+    const unsigned qid = to_peer ? kPeerQueue : regs::g_tx_queue;
     if (!ring_seg || !slot_seg || !scratch_seg ||
         !ring_seg->mapped() || !slot_seg->mapped() || !scratch_seg->mapped())
       return false;
-    const uint8_t idx = static_cast<uint8_t>(_tx_cur);
+    const uint8_t idx = static_cast<uint8_t>(cur);
     // TX inject is serial; reuse a small ring of physical pages while the
     // firmware command index / TFD slot keep the full 0..255 sequence.
     const size_t nslots = std::max<size_t>(1, slot_seg->bytes / kDmaPageBytes);
@@ -732,19 +748,20 @@ class IwmRadioSession {
     uint32_t rate = 0;
     if (ucast_data && _data_rate == kRateLadder) rate = cmd::ladder_rate_n_flags(_ladder.step);
     else if (ucast_data && _data_rate) rate = _data_rate | cmd::tx_ant_bits();
-    _tx_ucast[idx] = ucast_data;
+    (to_peer ? _peer_ucast : _tx_ucast)[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
                          idx, frame, len, slot_pa, scratch_pa, pc, error,
-                         rate, 3, !(ucast_data && !_data_ack))) {
+                         rate, 3, !(ucast_data && !_data_ack), static_cast<int>(qid),
+                         to_peer ? kPeerSta : cmd::kMonitorStaId)) {
       L("tx: prepare failed: " + error); return false;
     }
-    _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
+    _cmd->update_sched(qid, idx, pc.bc_ent);
     if (!fwload::nic_lock(_access)) { L("tx: nic_lock failed"); return false; }
     // DQA: CBBC for every queue was set once after ALIVE; rewriting the ring
     // base while the FH may still fetch the previous TFD can reset its read
     // index. The older non-DQA path keeps setting it here.
     if (!_dqa)
-      _access.write32(regs::FH_MEM_CBBC_QUEUE(regs::g_tx_queue),
+      _access.write32(regs::FH_MEM_CBBC_QUEUE(qid),
                       static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
     _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
     fwload::nic_unlock(_access);
@@ -763,7 +780,53 @@ class IwmRadioSession {
                     static_cast<unsigned long long>(slot_pa));
       L(d + y);
     }
-    _tx_cur = (_tx_cur + 1) % kRingEntries;
+    cur = (cur + 1) % kRingEntries;
+    return true;
+  }
+
+  // Station kPeerSta for `a` (the iPhone's AWDL address) on DQA queue
+  // kPeerQueue: ring base, write pointer, SCD_QUEUE_CFG, then ADD_STA with
+  // the queue in tfd_queue_msk (iwl_mvm_add_int_sta_with_queue order on the
+  // old TX API). LINK station type (0, the v7 default), mac MAC(0,0), no
+  // aggregation (tid_disable_tx all). One peer per radio run.
+  // shortcut: a second peer keeps using the monitor station; re-point the
+  // station (REMOVE_STA + ADD_STA) if multi-peer sends ever matter.
+  bool add_peer(const uint8_t a[6]) {
+    if (_peer_ready || _peer_failed) return _peer_ready;
+    if (!_dqa) { _peer_failed = true; return false; } // DQA queues only
+    const DmaSegment *ring = seg("peer-ring");
+    if (!ring || !ring->mapped() || !fwload::nic_lock(_access)) { _peer_failed = true; return false; }
+    std::memset(ring->va, 0, ring->bytes);
+    _access.write32(regs::FH_MEM_CBBC_QUEUE(kPeerQueue),
+                    static_cast<uint32_t>((ring->pa >> 8) & 0x0FFFFFFFu));
+    _access.write32(regs::HBUS_TARG_WRPTR, (kPeerQueue << 8) | 0);
+    fwload::nic_unlock(_access);
+    std::string error;
+    uint8_t scdq[cmd::kScdQueueCfgBytes] = {};
+    cmd::build_scd_queue_cfg_cmd(scdq, kPeerQueue, kPeerSta, 1 /* TX_FIFO_BE */, 0,
+                                 0 /* IWL_TID_NON_QOS */, false);
+    std::vector<uint8_t> sta(cmd::kAddStaCmdBytes, 0);
+    cmd::AddStaParams sp;
+    sp.sta_id = kPeerSta;
+    sp.mac_id = 0;
+    sp.station_type = 0; // IWL_STA_LINK
+    sp.queue_mask = 1u << kPeerQueue;
+    sp.sta_type_api = _sta_type_api;
+    sp.addr = a;
+    cmd::build_add_sta_cmd_ex(sta.data(), sta.size(), sp);
+    if (!send_checked(cmd::kScdQueueCfg, scdq, sizeof(scdq), "SCD_QUEUE_CFG peer", error) ||
+        !send_checked(cmd::kAddSta, sta.data(), _sta_type_api ? sta.size() : sta.size() - 4,
+                      "ADD_STA peer", error, true)) {
+      L("tx: peer station failed, staying on the monitor station: " + error);
+      _peer_failed = true;
+      return false;
+    }
+    std::memcpy(_peer_addr, a, 6);
+    _peer_ready = true;
+    char b[96];
+    std::snprintf(b, sizeof(b), "tx: peer station %u on queue %u for %02x:%02x:%02x:%02x:%02x:%02x",
+                  kPeerSta, kPeerQueue, a[0], a[1], a[2], a[3], a[4], a[5]);
+    L(b);
     return true;
   }
 
@@ -1094,6 +1157,13 @@ class IwmRadioSession {
                                 kSlotPages, 1});
     _layout.segments.push_back({"tx-scratch", kSlotPages * kDmaPageBytes,
                                 kSlotPages, 1});
+    // Peer queue (kPeerQueue, station kPeerSta): its own TFD ring and pages.
+    _layout.segments.push_back({"peer-ring", kRingEntries * kTfdBytes,
+                                ring_pages, ring_pages});
+    _layout.segments.push_back({"peer-slots", kSlotPages * kDmaPageBytes,
+                                kSlotPages, 1});
+    _layout.segments.push_back({"peer-scratch", kSlotPages * kDmaPageBytes,
+                                kSlotPages, 1});
   }
 
   const DmaSegment *seg(const char *name) const {
@@ -1173,6 +1243,14 @@ private:
   uint32_t _data_rate = kRateLadder;
   bool _data_ack = true;
   bool _qos_normal_ack = false;
+  static constexpr unsigned kPeerQueue = 10; // first DQA data queue
+  static constexpr uint8_t kPeerSta = 3;
+  bool _peer_mode = false, _peer_ready = false, _peer_failed = false;
+  bool _sta_type_api = false;
+  uint8_t _peer_addr[6] = {};
+  size_t _peer_cur = 0;
+  PendingTx _peer_copy[256];
+  bool _peer_ucast[256] = {};
   unsigned _tx_resp_logged = 0, _tx_data_logged = 0;
   std::mutex _txq_mutex;
   std::deque<PendingTx> _txq;

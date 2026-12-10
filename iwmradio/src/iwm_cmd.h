@@ -182,7 +182,9 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
                        uint64_t slot_pa, uint64_t scratch_pa,
                        PreparedCmd &out, std::string &error,
                        uint32_t rate_n_flags = 0, uint8_t data_retries = 3,
-                       bool want_ack = true) {
+                       bool want_ack = true, int qid = -1,
+                       uint8_t sta_id = kMonitorStaId) {
+  const uint8_t q = static_cast<uint8_t>(qid < 0 ? regs::g_tx_queue : qid);
   if (!frame || len == 0 || len > kMaxPayload) { error = "invalid TX frame"; return false; }
   // iwm_tx: the 802.11 header must end on a 4-byte boundary in the command
   // buffer; a 26-byte QoS data header gets 2 bytes of padding (MH_PAD).
@@ -208,7 +210,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
     error = "TX TFD ring too small"; return false;
   }
   std::memset(slot_va, 0, slot_cap);
-  CmdHeader h{0x1c, 0, slot_index, static_cast<uint8_t>(regs::g_tx_queue)};
+  CmdHeader h{0x1c, 0, slot_index, q};
   encode_header(h, slot_va);
   uint8_t *tx = slot_va + kCmdHeaderBytes;
   auto w16 = [&](size_t off, uint16_t v) {
@@ -236,7 +238,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   w32(4, flags);                          // explicit rate (below)
   // rate_n_flags: the caller's (unicast data rate ladder) or OFDM 6M.
   w32(12, rate_n_flags ? rate_n_flags : inject_rate_n_flags());
-  tx[16] = kMonitorStaId;
+  tx[16] = sta_id;
   tx[17] = 0;                            // sec_ctl: no encryption
   w32(40, 0xFFFFFFFFu);                 // life_time infinite
   // dram_lsb_ptr: the scratch field inside this very TX command, as
@@ -273,9 +275,9 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   out.total_bytes = total;
   // iwm_tx kicks with the index past the new TFD (ring->cur after ++), as
   // the command channel does; writing slot_index left this frame unqueued.
-  out.doorbell = static_cast<uint32_t>((regs::g_tx_queue << 8) | ((slot_index + 1u) & 0xFF));
+  out.doorbell = static_cast<uint32_t>((q << 8) | ((slot_index + 1u) & 0xFF));
   // iwm_update_sched: len + CRC(4) + delimiter(4), rounded to dwords.
-  out.bc_ent = static_cast<uint16_t>(((len + 8 + 3) / 4) | (kMonitorStaId << 12));
+  out.bc_ent = static_cast<uint16_t>(((len + 8 + 3) / 4) | (sta_id << 12));
   return true;
 }
 

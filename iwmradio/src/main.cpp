@@ -749,8 +749,9 @@ int main(int argc, char **argv) {
           // rate 6|9|12|18|24|36|48|54 (OFDM Mb/s) or mcs0..mcs7 (HT20).
           static std::string rate_said;
           if (FILE *rf = std::fopen("C:/ProgramData/nekodrop/iwm-rate.txt", "r")) {
-            char rb[32] = {}, sb[16] = {}, ab[8] = {}, qb[8] = {};
-            const int got = std::fscanf(rf, "%31s %15s %7s %7s", rb, sb, ab, qb);
+            char rb[32] = {}, sb[16] = {}, ab[8] = {}, qb[8] = {}, pb[8] = {};
+            const int got = std::fscanf(rf, "%31s %15s %7s %7s %7s", rb, sb, ab, qb, pb);
+            const bool peer = got >= 5 && pb[0] == '1';
             const bool ack = got < 3 || ab[0] != '0';
             const bool qn = got >= 4 && qb[0] == '1';
             std::fclose(rf);
@@ -766,12 +767,13 @@ int main(int argc, char **argv) {
               v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
               known = true;
             }
-            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack") + (qn ? " qn" : "");
+            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack") + (qn ? " qn" : "") + (peer ? " peer" : "");
             if (known && said != rate_said) {
               rate_said = said;
-              session->set_data_rate(v, sends, ack, qn);
+              session->set_data_rate(v, sends, ack, qn, peer);
               log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)" +
-                       (ack ? "" : ", no ACK") + (qn ? ", QoS normal ACK" : ""));
+                       (ack ? "" : ", no ACK") + (qn ? ", QoS normal ACK" : "") +
+                       (peer ? ", peer station" : ""));
             }
           }
           last_stat = now;

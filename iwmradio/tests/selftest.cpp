@@ -669,6 +669,15 @@ int main() {
     check(tfd[7 * iwm::dma::kTfdBytes + 3] == 2 &&
               tfd[tb1] == 0x14 && tfd[tb1 + 1] == 0x00 && tfd[tb1 + 2] == 0x10,
           "cmd: TX TFD TB1 packed 6 bytes after TB0");
+    // Peer queue/station: header queue, doorbell, sta_id and byte-count sta.
+    const uint8_t data[24] = {0x08, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+                              9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 0, 0};
+    check(iwm::cmd::prepare_tx(slot.data(), slot.size(), tfd.data(), tfd.size(),
+                               4, data, sizeof(data), 0x100000, 0x200000, pc, e,
+                               0, 3, true, 10, 3) &&
+              slot[3] == 10 && pc.doorbell == ((10u << 8) | 5u) && slot[4 + 16] == 3 &&
+              (pc.bc_ent >> 12) == 3 && (slot[4 + 4] & 0x08),
+          "cmd: TX_CMD on the peer queue uses the peer station, with ACK");
   }
 
   std::printf("iwm scaffold self-test: %s\n", failed ? "FAILED" : "ok");
