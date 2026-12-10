@@ -156,10 +156,21 @@ constexpr uint32_t kTxFlagStaRate = 1u << 4;
 // OFDM 6 Mb/s (PLCP 13) on the first valid TX antenna (RATE_MCS_ANT_POS 14).
 inline uint8_t g_tx_ant = 0x1;
 constexpr uint32_t kRate6MPlcp = 13;
-inline uint32_t inject_rate_n_flags() {
+inline uint32_t tx_ant_bits() {
   uint8_t ant = g_tx_ant & 0x7;
   ant = ant & 1 ? 1 : ant & 2 ? 2 : ant & 4 ? 4 : 1;
-  return kRate6MPlcp | (uint32_t(ant) << 14);
+  return uint32_t(ant) << 14; // RATE_MCS_ANT_POS
+}
+inline uint32_t inject_rate_n_flags() { return kRate6MPlcp | tx_ant_bits(); }
+
+// Unicast data rates for awdl::RateLadder steps on a one-stream card
+// (rate_n_flags v1): 0 legacy 24M (PLCP 9); 1-3 HT MCS 4/5/7 at 20 MHz;
+// 4-6 VHT 1SS MCS 4/7/8 at 80 MHz (RATE_MCS_VHT_MSK 1<<26, width 2<<11).
+inline uint32_t ladder_rate_n_flags(unsigned step) {
+  static const uint8_t mcs[7] = {0, 4, 5, 7, 4, 7, 8};
+  if (step == 0 || step > 6) return 9u | tx_ant_bits();
+  if (step <= 3) return (1u << 8) | mcs[step] | tx_ant_bits();
+  return (1u << 26) | (2u << 11) | mcs[step] | tx_ant_bits();
 }
 constexpr uint32_t kTxFlagSeqCtl = 1u << 13;
 
@@ -169,7 +180,8 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
                        uint8_t *tfd_va, size_t tfd_cap,
                        uint8_t slot_index, const uint8_t *frame, size_t len,
                        uint64_t slot_pa, uint64_t scratch_pa,
-                       PreparedCmd &out, std::string &error) {
+                       PreparedCmd &out, std::string &error,
+                       uint32_t rate_n_flags = 0, uint8_t data_retries = 3) {
   if (!frame || len == 0 || len > kMaxPayload) { error = "invalid TX frame"; return false; }
   // iwm_tx: the 802.11 header must end on a 4-byte boundary in the command
   // buffer; a 26-byte QoS data header gets 2 bytes of padding (MH_PAD).
@@ -221,7 +233,8 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
     flags |= 1u << 3;                     // ACK
   if (pad) { flags |= 1u << 20; w16(2, 1u << 13); }
   w32(4, flags);                          // explicit rate (below)
-  w32(12, inject_rate_n_flags());        // rate_n_flags: OFDM 6M, one antenna
+  // rate_n_flags: the caller's (unicast data rate ladder) or OFDM 6M.
+  w32(12, rate_n_flags ? rate_n_flags : inject_rate_n_flags());
   tx[16] = kMonitorStaId;
   tx[17] = 0;                            // sec_ctl: no encryption
   w32(40, 0xFFFFFFFFu);                 // life_time infinite
@@ -232,7 +245,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   w32(44, static_cast<uint32_t>(scratch_in_cmd & 0xFFFFFFFFu));
   tx[48] = static_cast<uint8_t>(scratch_in_cmd >> 32);
   tx[49] = 3;                            // rts_retry_limit
-  tx[50] = 3;                            // data_retry_limit
+  tx[50] = data_retries;                 // data_retry_limit
   tx[51] = tid;                          // tid_tspec
   // pm_frame_timeout: PM_FRAME_MGMT (2) for management except action (0).
   if (ftype == 0x00 && (frame[0] & 0xF0) != 0xD0) w16(52, 2);
@@ -531,10 +544,12 @@ inline void build_add_sta_cmd(uint8_t out[kAddStaCmdBytes]) {
 constexpr size_t kBtConfigBytes = 8;
 inline void build_bt_config_cmd(uint8_t out[kBtConfigBytes]) {
   std::memset(out, 0, kBtConfigBytes);
-  // iwm_send_bt_init_conf: mode IWM_BT_COEX_WIFI (3), modules HIGH_BAND_RET.
-  // NW mode (1) made the ucode arbitrate with BT once a MAC went active.
-  out[0] = 0x03;
-  out[4] = 1u << 4;
+  // iwl_mvm_send_bt_init_conf: mode BT_COEX_NW (1), modules SYNC2SCO |
+  // HIGH_BAND_RET. OpenBSD's BT_COEX_WIFI (3) gave Wi-Fi the shared antenna
+  // for good: the combo card's Bluetooth stopped advertising ("Waiting")
+  // until the BT adapter was restarted, so the PC could not wake iPhones.
+  out[0] = 0x01;
+  out[4] = (1u << 2) | (1u << 4);
 }
 
 // struct iwm_phy_cfg_cmd, 12 bytes (IWM_PHY_CONFIGURATION_CMD 0x6a).

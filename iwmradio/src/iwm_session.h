@@ -32,6 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "awdl_rate.h"
 #include "iwm_cmd.h"
 #include "iwm_dma.h"
 #include "iwm_dma_pool.h"
@@ -490,6 +491,7 @@ class IwmRadioSession {
     L("monitor contexts set on channel " + std::to_string(channel));
 
     _channel = channel;
+    _width = width;
     _open = true;
     // Snapshot the current RB contents so poll() only reports NEW frames.
     capture_rx_baseline();
@@ -529,9 +531,19 @@ class IwmRadioSession {
         if (code == REPLY_TX_CMD && plen >= 4 + 36 + 2) {
           // iwm_tx_resp (API v3) after the 4-byte rx header; status @36.
           const uint16_t status = rd16le(pl + 36);
+          const bool ok = (status & 0xFF) == 0x01 || (status & 0xFF) == 0x02;
           ++_tx_resp_total;
-          if ((status & 0xFF) == 0x01 || (status & 0xFF) == 0x02) ++_tx_resp_ok;
+          if (ok) ++_tx_resp_ok;
           else { ++_tx_resp_fail; _tx_last_fail = status; }
+          // Rate ladder: first-attempt outcome, and a give-up when every
+          // retry failed (iwx radio_main). pl[3] = failure_frame (retries).
+          const uint8_t ridx = rb[off + 6];
+          if (_tx_ucast[ridx]) {
+            _tx_ucast[ridx] = false;
+            const bool wide80 = _channel > 14 && _width >= 80;
+            if (!ok) _ladder.note_give_up();
+            else _ladder.note(pl[3] == 0, wide80);
+          }
         } else if (code == REPLY_RX_PHY_CMD && plen >= 60) {
           _phy_energy = static_cast<uint8_t>(rd32le(pl + 24 + 4) & 0xFF); // non_cfg_phy[1]
           _phy_rate = rd32le(pl + 56);
@@ -593,8 +605,14 @@ class IwmRadioSession {
                                     : scratch_seg->pa + slot_i * kDmaPageBytes;
     cmd::PreparedCmd pc;
     std::string error;
+    // Unicast data follows the awdl::RateLadder (as the iwx radio does);
+    // everything else goes at OFDM 6M with 3 retries.
+    const bool ucast_data = len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
+    const uint32_t rate = ucast_data ? cmd::ladder_rate_n_flags(_ladder.step) : 0;
+    _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
-                         idx, frame, len, slot_pa, scratch_pa, pc, error)) {
+                         idx, frame, len, slot_pa, scratch_pa, pc, error,
+                         rate, ucast_data ? 15 : 3)) {
       L("tx: prepare failed: " + error); return false;
     }
     _cmd->update_sched(regs::g_tx_queue, idx, pc.bc_ent);
@@ -671,9 +689,9 @@ class IwmRadioSession {
                   rd16le(st), rd16le(st + 4));
     std::string s = std::string("rx-status ") + b;
     {
-      char t[96];
-      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X",
-                    _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail);
+      char t[128];
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X rate-step=%u",
+                    _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _ladder.step);
       s += t;
     }
     unsigned counts[256] = {};
@@ -1016,6 +1034,9 @@ class IwmRadioSession {
   size_t _tx_cur = 0; // next monitor injection slot
   size_t _tx_count = 0;
   std::string _country;
+  awdl::RateLadder _ladder;
+  bool _tx_ucast[256] = {};
+  unsigned _width = 20;
   bool _fw_error_logged = false;
   uint8_t _channel = 0;
   bool _open = false;
