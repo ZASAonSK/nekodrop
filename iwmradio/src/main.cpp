@@ -677,6 +677,7 @@ int main(int argc, char **argv) {
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_stat).count() >= 2) {
           log_line(session->rx_stats());
+          session->check_fw_error();
           last_stat = now;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

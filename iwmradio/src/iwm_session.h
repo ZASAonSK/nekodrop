@@ -585,6 +585,21 @@ class IwmRadioSession {
                       static_cast<uint32_t>((ring_seg->pa >> 8) & 0x0FFFFFFFu));
     _access.write32(regs::HBUS_TARG_WRPTR, pc.doorbell);
     fwload::nic_unlock(_access);
+    if (++_tx_count <= 2) {
+      // The first TX commands as the device sees them: TFD + command bytes.
+      std::string d = "tx: frame " + std::to_string(_tx_count) + " tfd:";
+      const uint8_t *t = ring_seg->va + idx * dma::kTfdBytes;
+      char x[8];
+      for (size_t i = 0; i < 4 + 3 * 6; ++i) { std::snprintf(x, sizeof(x), " %02X", t[i]); d += x; }
+      d += " cmd:";
+      for (size_t i = 0; i < 4 + 56 + 26 && i < pc.total_bytes; ++i) {
+        std::snprintf(x, sizeof(x), " %02X", slot_va[i]); d += x;
+      }
+      char y[64];
+      std::snprintf(y, sizeof(y), " total=%zu slot_pa=0x%llX", pc.total_bytes,
+                    static_cast<unsigned long long>(slot_pa));
+      L(d + y);
+    }
     _tx_cur = (_tx_cur + 1) % kRingEntries;
     return true;
   }
@@ -828,6 +843,22 @@ class IwmRadioSession {
   static void sleep_us_ms(unsigned ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   }
+  // Called from the RX loop: once the ucode asserts (SW_ERR/HW_ERR), log
+  // its error table a single time so a TX-path crash names itself.
+  bool check_fw_error() {
+    if (_fw_error_logged || !_open) return _fw_error_logged;
+    const uint32_t csr_int = _access.read32(regs::CSR_INT);
+    if (csr_int == 0xFFFFFFFFu ||
+        (csr_int & (regs::CSR_INT_BIT_SW_ERR | regs::CSR_INT_BIT_HW_ERR))) {
+      _fw_error_logged = true;
+      char b[96];
+      std::snprintf(b, sizeof(b), "firmware error while running (CSR_INT=0x%08X, tx injected %zu)",
+                    csr_int, _tx_count);
+      L(b);
+      dump_fw_error();
+    }
+    return _fw_error_logged;
+  }
   void dump_fw_error() {
     char b[64];
     std::snprintf(b, sizeof(b), "fw state: CSR_INT=0x%08X GP_CNTRL=0x%08X",
@@ -941,6 +972,8 @@ class IwmRadioSession {
   std::unordered_set<uint64_t> _seen;
   size_t _rb_cur = 0; // next RX buffer to process (uCode write cursor chase)
   size_t _tx_cur = 0; // next monitor injection slot
+  size_t _tx_count = 0;
+  bool _fw_error_logged = false;
   uint8_t _channel = 0;
   bool _open = false;
 };

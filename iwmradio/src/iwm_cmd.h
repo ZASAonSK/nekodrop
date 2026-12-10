@@ -222,6 +222,7 @@ inline bool prepare_tx(uint8_t *slot_va, size_t slot_cap,
   tx[49] = 3;                            // rts_retry_limit
   tx[50] = 3;                            // data_retry_limit
   tx[51] = 8;                            // tid_tspec = IWM_MAX_TID_COUNT
+  if ((frame[0] & 0x0C) == 0x00) w16(52, 2); // pm_frame_timeout for management
   std::memcpy(tx + kTxCmdBytes, frame, hdrlen);
   std::memcpy(tx + kTxCmdBytes + hdrlen + pad, frame + hdrlen, len - hdrlen);
 
