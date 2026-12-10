@@ -607,7 +607,12 @@ class IwmRadioSession {
     std::string error;
     // Unicast data follows the awdl::RateLadder (as the iwx radio does);
     // everything else goes at OFDM 6M with 3 retries.
-    const bool ucast_data = len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
+    // Off for now: with the ladder (24M+, 15 retries) the AC 3168 ucode
+    // asserted mid-transfer twice (0xEDC, 0x1036); 6M with 3 retries ran a
+    // whole 74 MB transfer at 2.2 MB/s.
+    constexpr bool kUseRateLadder = false;
+    const bool ucast_data = kUseRateLadder &&
+                            len >= 24 && (frame[0] & 0x0C) == 0x08 && !(frame[4] & 0x01);
     const uint32_t rate = ucast_data ? cmd::ladder_rate_n_flags(_ladder.step) : 0;
     _tx_ucast[idx] = ucast_data;
     if (!cmd::prepare_tx(slot_va, kDmaPageBytes, ring_seg->va, ring_seg->bytes,
