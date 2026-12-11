@@ -536,8 +536,23 @@ class IwmRadioSession {
         if (code == REPLY_TX_CMD && plen >= 4 + 36 + 2) {
           // iwm_tx_resp (API v3) after the 4-byte rx header; status @36.
           const uint16_t status = rd16le(pl + 36);
-          const bool ok = (status & 0xFF) == 0x01 || (status & 0xFF) == 0x02;
+          bool ok = (status & 0xFF) == 0x01 || (status & 0xFF) == 0x02;
           ++_tx_resp_total;
+          // Software ACK: the ucode does not match the peer's ACK to injected
+          // frames (bugzilla 196715) but hands it to us as a control frame,
+          // just before this response. A fresh one turns a failure into a
+          // delivery for unicast data.
+          {
+            const bool udata = ((rb[off + 7] & 0x1F) == kPeerQueue ? _peer_copy : _tx_copy)[rb[off + 6]]
+                                   .bytes.size() >= 24;
+            if (_ack_credit && std::chrono::steady_clock::now() - _ack_credit_at > std::chrono::milliseconds(3))
+              _ack_credit = 0;
+            if (!ok && udata && _ack_credit) {
+              --_ack_credit;
+              ok = true;
+              ++_soft_acked;
+            }
+          }
           if (((rb[off + 7] & 0x1F) == kPeerQueue ? _peer_copy : _tx_copy)[rb[off + 6]].bytes.size() >= 24 &&
               _tx_resp_logged < 12) {
             ++_tx_resp_logged;
@@ -590,6 +605,16 @@ class IwmRadioSession {
             const uint32_t pkt_status = rd32le(pl + 4 + mpdu_len);
             constexpr uint32_t kCrcOk = 0x01, kOverrunOk = 0x02;
             if ((pkt_status & (kCrcOk | kOverrunOk)) == (kCrcOk | kOverrunOk)) {
+              // An ACK to our AWDL address (fc 0xD4, RA at 4): credit for
+              // the TX response that follows it.
+              if (pl[4] == 0xD4 && mpdu_len >= 10 && _have_own &&
+                  std::memcmp(pl + 4 + 4, _own_addr, 6) == 0) {
+                ++_ack_rx;
+                if (_soft_ack) {
+                  _ack_credit = _ack_credit < 4 ? _ack_credit + 1 : 4;
+                  _ack_credit_at = std::chrono::steady_clock::now();
+                }
+              }
               MonFrame f;
               f.data = pl + 4;
               f.len = mpdu_len >= 14 ? mpdu_len - 4u : mpdu_len; // drop the FCS
@@ -860,6 +885,8 @@ class IwmRadioSession {
     cmd::build_mcast_filter_cmd(mcast, a);
     send_checked(cmd::kMcastFilterCmd, mcast, sizeof(mcast), "MCAST_FILTER", error);
     char b[64];
+    std::memcpy(_own_addr, a, 6);
+    _have_own = true;
     std::snprintf(b, sizeof(b), "address %02x:%02x:%02x:%02x:%02x:%02x on the listener MAC",
                   a[0], a[1], a[2], a[3], a[4], a[5]);
     L(b);
@@ -891,10 +918,10 @@ class IwmRadioSession {
                   rd16le(st), rd16le(st + 4));
     std::string s = std::string("rx-status ") + b;
     {
-      char t[192];
-      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate=0x%X sends=%u ack=%d",
+      char t[256];
+      std::snprintf(t, sizeof(t), " tx-resp=%u ok=%u fail=%u last_fail=0x%04X resent=%u gave_up=%u lost=%u rate=0x%X sends=%u ack=%d ack-rx=%u soft-acked=%u",
                     _tx_resp_total, _tx_resp_ok, _tx_resp_fail, _tx_last_fail, _tx_resent, _tx_gave_up,
-                    _tx_resp_lost, _data_rate, _max_sends, _data_ack ? 1 : 0);
+                    _tx_resp_lost, _data_rate, _max_sends, _data_ack ? 1 : 0, _ack_rx, _soft_acked);
       s += t;
     }
     unsigned counts[256] = {};
@@ -1254,6 +1281,10 @@ class IwmRadioSession {
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
   static constexpr int kMaxHoldMs = 450;       // awdl_sched::kPeerPauseCeilingUS
   unsigned _tx_held = 0;
+  uint8_t _own_addr[6] = {};
+  bool _have_own = false, _soft_ack = true;
+  unsigned _ack_rx = 0, _soft_acked = 0, _ack_credit = 0;
+  std::chrono::steady_clock::time_point _ack_credit_at{};
   unsigned _max_sends = awdl::kResendMaxAttempts;
 public:
   static constexpr uint32_t kRateLadder = 0xFFFFFFFFu; // set_data_rate: follow awdl::RateLadder
