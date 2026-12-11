@@ -6,6 +6,13 @@
 !/.claude/agents/
 /app/*/bin/
 /app/*/obj/
+/_tools/
 
 __pycache__/
 *.pyc
+
+# local CI artifact downloads (not source)
+iwm-scaffold.zip
+iwm-scaffold-*.zip
+iwm_extract/
+iwm_extract_*/

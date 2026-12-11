@@ -191,7 +191,7 @@ begin
   try
     if not Exec(PowerShell,
         '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\nekodrop-stage\install.ps1') +
-        '" -Target "' + ExpandConstant('{app}') + '" -Modules auto',
+        '" -Target "' + ExpandConstant('{app}') + '" -Modules auto -AllowIwmScaffold',
         '', SW_HIDE, ewWaitUntilTerminated, Code) then
       Code := -1;
   finally

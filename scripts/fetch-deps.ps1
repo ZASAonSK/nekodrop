@@ -8,7 +8,7 @@
 #   winlibs MinGW   GCC for awdld
 #   WDK (NuGet)     UMDF headers and tools, only when no WDK is installed
 # Pinned to the versions nekodrop is tested with; the downloads are checked by SHA-256.
-param([switch]$Rtw89Only)
+param([switch]$Rtw89Only, [switch]$IwmOnly)
 
 $ErrorActionPreference = 'Stop'
 $tp = Join-Path (Split-Path $PSScriptRoot -Parent) 'third_party'
@@ -48,8 +48,29 @@ function Get-Rtw89Firmware {
   "linux-firmware (Realtek RTL8922AE) @ $($lfw.Substring(0, 7))"
 }
 
+# Intel 7000-series (iwm) firmware for the experimental AC 3165/3168 scaffold.
+# itlwm ships these as `iwm-*-*` containers (not Linux .ucode); see
+# itlwm/hal_iwm/if_iwmreg.h. Pinned to the ForbiddenItlwm commit used below.
+function Get-IwmFirmware {
+  $iwmFw = Join-Path $tp 'firmware-iwm'
+  New-Item -ItemType Directory -Force $iwmFw | Out-Null
+  foreach ($f in @(
+      @('iwm-7265-17', '91F699308F102A9ED90217D813BFDB355464ECE958A4F8AC96BBA5E9D77FE870'),
+      @('iwm-3168-29', '3AFAE7BF4BB5FBB83A895EC7AD097B9FD20B7D8794F405C2823CBEA5284E65C3'),
+      @('iwlwifi-firmware-license', '16D5040C7CF851FC693B7542E20870935B99802533EA1BFD231C377A2305E5C5'))) {
+    $src = if ($f[0] -eq 'iwlwifi-firmware-license') { $f[0] } else { "itlwm/firmware/$($f[0])" }
+    Get-File "https://raw.githubusercontent.com/retropineaple/ForbiddenItlwm/96ff71e0211789239f6fbf6b64ac8e7fd22b41aa/$src" `
+             (Join-Path $iwmFw $f[0]) $f[1]
+  }
+  'ForbiddenItlwm firmware (iwm-7265-17 / iwm-3168-29) for the 3165/3168 scaffold'
+}
+
 if ($Rtw89Only) {
   Get-Rtw89Firmware
+  return
+}
+if ($IwmOnly) {
+  Get-IwmFirmware
   return
 }
 
@@ -86,6 +107,8 @@ Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$lfw/intel/iwl
 Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$lfw/intel/iwlwifi/iwlwifi-ma-b0-hr-b0-89.ucode" `
          "$fwDir\iwlwifi-ma-b0-hr-b0-89.ucode" '50E64CC84D5E993745E12014B8842AED2D7DD22F5B01631E3672169FC81A1090'
 'iwlwifi-ma-b0-hr-b0-89.ucode (Ma-hr, AX201 on Meteor Lake)'
+
+Get-IwmFirmware
 
 # MT7902 firmware: three files, not a clone of all of linux-firmware. From its
 # GitLab copy: git.kernel.org answers scripts with a bot check page.

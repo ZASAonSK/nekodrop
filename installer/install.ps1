@@ -24,7 +24,7 @@
 # only AirDrop (with the radar view) for a new install. Every module's files are
 # always installed; modules.json only says which are on, so the plugin store
 # turns modules on and off without downloading anything.
-param([switch]$DryRun, [string]$Target = "$env:ProgramFiles\nekodrop", [switch]$SelfTest, [string]$Modules = '*')
+param([switch]$DryRun, [string]$Target = "$env:ProgramFiles\nekodrop", [switch]$SelfTest, [string]$Modules = '*', [switch]$AllowIwmScaffold)
 $ErrorActionPreference = 'Stop'
 
 # Started from PowerShell 7, Windows PowerShell inherits PS7's PSModulePath:
@@ -49,7 +49,7 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 #
 # The supported IDs are iwxradio/src/cards.h's kDeviceIds, the register
 # proxy's INF, report.ps1's, restore.ps1's and install.ps1's check: keep them in step.
-$SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40')
+$SupportedIntelIds = @('43F0', 'A0F0', '02F0', '06F0', '34F0', '3DF0', '4DF0', '2723', '2725', '7A70', '7AF0', '51F0', '51F1', '54F0', '7F70', '7740', 'A840', '7E40', '3165', '24FB')
 # Known Wi-Fi chips, 'vendor:device' -> kind, name. Used to name the chip and to
 # find a card that has no driver (it is then no network adapter). Never used to
 # call a device wireless by its vendor alone: Intel and Realtek make Ethernet
@@ -59,6 +59,9 @@ $WifiChips = @{
   '8086:2720' = @('intel-fw', 'Intel QnJ')
   '8086:2726' = @('intel-fw', 'Intel SnJ')
   '8086:2729' = @('intel-fw', 'Intel Ma (Meteor Lake CNVi)')
+  # Intel 7000-series (iwm): on-demand monitor/inject via nekodrop-radio-iwm.exe.
+  '8086:3165' = @('supported', 'Intel AC 3165 (iwm)')
+  '8086:24FB' = @('supported', 'Intel AC 3168 (iwm)')
   # Intel Wi-Fi 7 (Linux iwlwifi's Bz/Gl/Sc device IDs): BE200 and the
   # BE201-class FM radio are experimental (Concurrent and on-demand).
   '8086:272B' = @('intel-be-exp', 'Intel BE200 (Wi-Fi 7)')
@@ -122,6 +125,7 @@ $WifiKinds = @{
   'supported-rtl' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8852BE/RTL8852CE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
   'supported-rtw89' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8922AE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
   'intel-fw'      = @('not supported: its firmware is not shipped upstream', 'nekodrop runs the Intel cards whose firmware ForbiddenItlwm ships (API 68); this one has none there.')
+  'iwm-scaffold'  = @('not supported: Intel 7000-series iwm backend is a scaffold (Stage 2)', 'Recognized for diagnostics only; the daemon refuses to drive the card until the iwm firmware and queues are ported.')
   'intel-be-exp'  = @('supported by nekodrop (experimental, Concurrent Wi-Fi beside AirDrop or on-demand, not yet run on a real card)', 'Joins Wi-Fi beside AirDrop or runs on demand while Windows keeps Wi-Fi. Please post a diagnostic report in an issue whether it works or not.')
   'intel-be211'   = @('not supported: Intel BE211 uses an unported WH radio', 'The BE211 needs different firmware from the BE201 despite sharing PCI ID 8086:A840.')
   'intel-be'      = @('not supported: this Intel Wi-Fi 7 card is not ported yet', 'Among Intel Wi-Fi 7 cards nekodrop runs only the BE200 and BE201, both experimental; others need a port (docs/BE200.md).')
@@ -354,9 +358,18 @@ if ($SelfTest) {
   function Ascii([string]$s) { return ("$s" -cmatch '^[\x09\x0A\x0D\x20-\x7E]*$') }
 
   # Exact supported IDs with a 4-hex boundary.
-  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
+  if ($SupportedCardPattern -ne '^PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|3165|24FB)|VEN_8086&DEV_272B|VEN_10EC&DEV_(C852|B852|B85B|8922)|VEN_14C3&DEV_(7902|7961|0608|7922|0616|7925|0717|7927|6639|0738))(?=&|\\|$)') {
     $fail += "supported-card pattern changed: $SupportedCardPattern"
   }
+  # The 3165 is now a supported iwm monitor/inject card, but a 5-digit
+  # lookalike or the 3168 sibling must still never match.
+  $iwm3165 = '^PCI\\VEN_8086&DEV_3165(?=&|\\|$)'
+  if ("PCI\VEN_8086&DEV_3165&SUBSYS_40108086&REV_81\4&3E9B490&0&00E2" -notmatch $iwm3165) { $fail += '3165 id not matched' }
+  if ("PCI\VEN_8086&DEV_31651&SUBSYS_40108086" -match $iwm3165) { $fail += '5-digit DEV_31651 matched 3165' }
+  if ("PCI\VEN_8086&DEV_3168&SUBSYS_40108086" -match $iwm3165) { $fail += 'sibling 3168 matched 3165' }
+  if ("PCI\VEN_8086&DEV_3165" -notmatch $SupportedCardPattern) { $fail += '3165 missing from daily-use supported pattern' }
+  if ("PCI\VEN_8086&DEV_24FB&SUBSYS_21108086&REV_10" -notmatch $SupportedCardPattern) { $fail += 'AC 3168 (24FB) missing from daily-use supported pattern' }
+  if ("PCI\VEN_8086&DEV_24FD&SUBSYS_00108086" -match $SupportedCardPattern) { $fail += '8265 (24FD) matched the supported pattern' }
   foreach ($mtkDev in '7902', '7961', '0608', '7922', '0616') {
     if ("PCI\VEN_14C3&DEV_$mtkDev&SUBSYS_60401A3B&REV_00\4&1" -notmatch $SupportedCardPattern) { $fail += "14C3:$mtkDev not accepted" }
     if ("PCI\VEN_14C3&DEV_$($mtkDev)1&SUBSYS_60401A3B" -match $SupportedCardPattern) { $fail += "5-digit DEV_$($mtkDev)1 matched as MediaTek" }
@@ -662,7 +675,15 @@ function Step($what, [scriptblock]$do) {
 }
 
 $pnpAll = @(Get-PnpDevice -PresentOnly)
-if (-not ($pnpAll | Where-Object { Test-SupportedWifiCard $_ })) {
+# Diagnostic-only installs (Intel AC 3165 iwm scaffold, --hw-probe calibration):
+# let the installer lay down the signed regproxy driver + radio daemon even
+# though no card here is a supported daily-use card. The 3165 profile stays
+# Active:false and nothing binds the card automatically, so this cannot take
+# Wi-Fi away by itself. The caller must opt in with -AllowIwmScaffold.
+$iwmScaffoldForDiagnostics = $AllowIwmScaffold -and @($pnpAll | Where-Object {
+  "$($_.InstanceId)" -match '^PCI\\VEN_8086&DEV_(3165|24FB)(?=&|\\|$)'
+}).Count -gt 0
+if (-not $iwmScaffoldForDiagnostics -and -not ($pnpAll | Where-Object { Test-SupportedWifiCard $_ })) {
   $cnviWifi7 = $pnpAll | Where-Object { Test-UnportedCnviRadio $_ } | Select-Object -First 1
   if ($cnviWifi7) { throw (Format-CnviWifi7Message $cnviWifi7) }
   if ($pnpAll | Where-Object { Test-UnportedBe211 $_.InstanceId $_.FriendlyName }) { throw $Be211UnsupportedMessage }
@@ -677,6 +698,9 @@ if (-not ($pnpAll | Where-Object { Test-SupportedWifiCard $_ })) {
   if (-not $refusal) { $refusal = $NoSupportedCard }
   throw $refusal
 }
+if ($iwmScaffoldForDiagnostics) {
+  Write-Host 'NOTE: diagnostic install for Intel AC 3165/3168 (iwm scaffold); the card stays inactive and will not be taken over.'
+}
 
 'Files'
 # Every process running from the install folder, not only ours by name: the
@@ -687,7 +711,7 @@ function Stop-FromTarget {
   $root = [IO.Path]::GetFullPath($Target).TrimEnd('\') + '\'
   # Never by path under a drive root or a folder that is not nekodrop's.
   $byPath = $root.Length -gt 4 -and ((Test-Path (Join-Path $root 'NekoDropService.exe')) -or (Test-Path (Join-Path $root 'python\python.exe')))
-  $ours = @(Get-Process nekodrop, nekodrop-radio, nekodrop-radio-rtl, nekodrop-radio-rtw89, nekodrop-radio-mt, nekodrop-radio-mtk, awdld, NekoDropService -ErrorAction SilentlyContinue) +
+  $ours = @(Get-Process nekodrop, nekodrop-radio, nekodrop-radio-iwm, nekodrop-radio-rtl, nekodrop-radio-rtw89, nekodrop-radio-mt, nekodrop-radio-mtk, awdld, NekoDropService -ErrorAction SilentlyContinue) +
           @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
               try { $byPath -and $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } catch { $false } })
   # Processes started from elsewhere that name the folder on their command
