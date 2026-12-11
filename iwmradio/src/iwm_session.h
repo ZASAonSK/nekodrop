@@ -26,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -651,7 +652,10 @@ class IwmRadioSession {
   // in-flight frame owns one of kSlotPages command pages (idx % 64), so
   // sending past that overwrote commands the firmware was still reading
   // (lost frames, 0x83, and ucode asserts under load).
-  unsigned pump_tx() {
+  // `may_send(ra)` false holds unicast data for that receiver (the peer is
+  // off our channel), for at most kMaxHoldMs after it was queued.
+  unsigned tx_held() const { return _tx_held; }
+  unsigned pump_tx(const std::function<bool(const uint8_t *)> &may_send = nullptr) {
     unsigned sent = 0;
     for (;;) {
       unsigned inflight = static_cast<unsigned>(_tx_count - _tx_resp_total - _tx_resp_lost);
@@ -667,7 +671,19 @@ class IwmRadioSession {
         // First frame not waiting on its resend backoff.
         const auto now = std::chrono::steady_clock::now();
         auto it = _txq.begin();
-        while (it != _txq.end() && it->not_before > now) ++it;
+        bool held = false;
+        while (it != _txq.end()) {
+          if (it->not_before > now) { ++it; continue; }
+          const auto &b = it->bytes;
+          if (may_send && b.size() >= 24 && (b[0] & 0x0C) == 0x08 && !(b[4] & 0x01) &&
+              now - it->t0 < std::chrono::milliseconds(kMaxHoldMs) && !may_send(b.data() + 4)) {
+            held = true;
+            ++it;
+            continue;
+          }
+          break;
+        }
+        if (held) ++_tx_held;
         if (it == _txq.end()) break;
         p = std::move(*it);
         _txq.erase(it);
@@ -1236,6 +1252,8 @@ class IwmRadioSession {
     std::chrono::steady_clock::time_point not_before{};
   };
   static constexpr unsigned kMaxInflight = 48; // < kSlotPages
+  static constexpr int kMaxHoldMs = 450;       // awdl_sched::kPeerPauseCeilingUS
+  unsigned _tx_held = 0;
   unsigned _max_sends = awdl::kResendMaxAttempts;
 public:
   static constexpr uint32_t kRateLadder = 0xFFFFFFFFu; // set_data_rate: follow awdl::RateLadder

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "awdl_policy.h"
+#include "awdl_schedule.h"
 #include "iwm_device.h"
 #include "iwm_cmd.h"
 #include "iwm_dma_pool.h"
@@ -580,8 +581,46 @@ int main(int argc, char **argv) {
   unsigned peer5g = 0;
   std::string peer_cc, peer_cc_said;
   unsigned peer_cc_seen = 0;
+  // The peer's AWDL schedule (iwx radio_main's agg.sched, upstream iface161):
+  // unicast data to it is held while its sequence has it off our channel.
+  // The AC 3168 ucode never sees ACKs for injected frames (Linux bugzilla
+  // 196715), so sending into its away slots just loses the frames.
+  awdl_sched::PeerSchedule sched{};
+  sched.assumeZero = true;
+  uint8_t sched_peer[6] = {};
+  bool have_sched_peer = false;
+  uint64_t sched_peer_rx_us = 0;
+  std::atomic<bool> gate_on{true};
+  const auto mono_us = [] {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
   auto enqueue_rx = [&](const iwm::MonFrame &f) {
     if (f.len == 0 || f.len > RADIO_LINK_MAX_PAYLOAD) return;
+    if (f.len >= 16 && !(f.data[10] & 1)) {
+      const uint64_t t = mono_us();
+      const uint8_t *from = f.data + 10;
+      bool is_sched = have_sched_peer && std::memcmp(from, sched_peer, 6) == 0;
+      if (awdl::is_awdl_action(f.data, f.len)) {
+        awdl_sched::PeerSyncInfo info{};
+        bool bad = false;
+        if ((is_sched || !sched.fresh(t)) && awdl_sched::peerSyncFromAction(f.data, f.len, &info, &bad)) {
+          if (!is_sched) {
+            sched.reset();
+            std::memcpy(sched_peer, from, 6);
+            have_sched_peer = true;
+          }
+          sched.notePeerFrame(t);
+          sched.note(info, t, static_cast<uint8_t>(opt.channel));
+        } else if (is_sched) {
+          if (bad) sched.invalidate();
+          else sched.notePeerFrame(t);
+        }
+      } else if (is_sched) {
+        sched_peer_rx_us = t;
+        sched.notePeerFrame(t);
+      }
+    }
     // Diagnostics: Block Ack traffic (ADDBA/DELBA actions, BAR, BA) and the
     // first QoS data frames from a peer, with their QoS control.
     {
@@ -729,7 +768,14 @@ int main(int argc, char **argv) {
           }
           if (at < shm_tx.size()) session->queue_tx(shm_tx.data() + at, shm_tx.size() - at);
         }
-        if (unsigned sent = session->pump_tx()) {
+        const auto may_send = [&](const uint8_t *ra) {
+          if (!gate_on || !have_sched_peer || std::memcmp(ra, sched_peer, 6) != 0) return true;
+          const uint64_t t = mono_us();
+          const bool dozing = sched.presentEntries() <= awdl_sched::kPeerDozeMaxEntries &&
+                              (!sched_peer_rx_us || t - sched_peer_rx_us > 100000);
+          return sched.sendGate(t, dozing, 4000) == awdl_sched::PeerSchedule::SendGate::Open;
+        };
+        if (unsigned sent = session->pump_tx(may_send)) {
           const uint64_t before = total_tx;
           total_tx += sent;
           if (before < 3 || total_tx / 500 != before / 500)
@@ -744,14 +790,25 @@ int main(int argc, char **argv) {
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_stat).count() >= 2) {
           log_line(session->rx_stats());
+          {
+            const uint64_t t = mono_us();
+            char sb[160];
+            std::snprintf(sb, sizeof(sb),
+                          "sched: peer=%d fresh=%d known=%d calibrated=%d present=%u/16 eaw=%lluus gate=%d held=%u",
+                          have_sched_peer ? 1 : 0, sched.fresh(t) ? 1 : 0, sched.known() ? 1 : 0,
+                          sched.calibrated ? 1 : 0, sched.presentEntries(),
+                          static_cast<unsigned long long>(sched.eawUS), gate_on ? 1 : 0, session->tx_held());
+            log_line(sb);
+          }
           session->check_fw_error();
           // Test knob: C:/ProgramData/nekodrop/iwm-rate.txt = "<rate> <sends> [ack]",
           // rate 6|9|12|18|24|36|48|54 (OFDM Mb/s) or mcs0..mcs7 (HT20).
           static std::string rate_said;
           if (FILE *rf = std::fopen("C:/ProgramData/nekodrop/iwm-rate.txt", "r")) {
-            char rb[32] = {}, sb[16] = {}, ab[8] = {}, qb[8] = {}, pb[8] = {};
-            const int got = std::fscanf(rf, "%31s %15s %7s %7s %7s", rb, sb, ab, qb, pb);
+            char rb[32] = {}, sb[16] = {}, ab[8] = {}, qb[8] = {}, pb[8] = {}, gb[8] = {};
+            const int got = std::fscanf(rf, "%31s %15s %7s %7s %7s %7s", rb, sb, ab, qb, pb, gb);
             const bool peer = got >= 5 && pb[0] == '1';
+            const bool gate = got < 6 || gb[0] != '0';
             const bool ack = got < 3 || ab[0] != '0';
             const bool qn = got >= 4 && qb[0] == '1';
             std::fclose(rf);
@@ -767,13 +824,14 @@ int main(int argc, char **argv) {
               v = (1u << 8) | static_cast<uint32_t>(r[3] - '0');
               known = true;
             }
-            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack") + (qn ? " qn" : "") + (peer ? " peer" : "");
+            const std::string said = r + " " + std::to_string(sends) + (ack ? " ack" : " noack") + (qn ? " qn" : "") + (peer ? " peer" : "") + (gate ? " gate" : "");
             if (known && said != rate_said) {
               rate_said = said;
               session->set_data_rate(v, sends, ack, qn, peer);
+              gate_on = gate;
               log_line("tx: unicast data rate " + r + ", " + std::to_string(sends) + " send(s)" +
                        (ack ? "" : ", no ACK") + (qn ? ", QoS normal ACK" : "") +
-                       (peer ? ", peer station" : ""));
+                       (peer ? ", peer station" : "") + (gate ? ", schedule gate" : ""));
             }
           }
           last_stat = now;
